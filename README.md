@@ -15,14 +15,16 @@ docker compose up --build
 ```
 
 Open http://localhost:8000. The first build takes a few minutes.
-Stop the app with `docker compose down`, which also deletes downloaded files.
+Stop the app with `docker compose down`. A normal stop also deletes the downloaded files.
+If the app was killed, they are deleted at the next start.
 
 Compose runs the app without a login, so it is reachable only from your own computer.
+Without a login the app answers only at `localhost`, `127.0.0.1` and `[::1]`, on any port. Other names are refused, so that a website cannot use the app through your browser.
 Deployment to Azure is planned but not included yet.
 
 ## What you get
 
-- **MP4:** up to 1080p, H.264 with AAC sound when the site offers it. Otherwise the best available format, which can have another file type.
+- **MP4:** up to 1080p, counted on the shorter side, so a portrait video can be 1080x1920. H.264 with AAC sound when the site offers it. Otherwise the best available format, which can have another file type.
 - **MP3:** 192 kbps, with title and cover art when available.
 
 A file stays available for one hour. Starting a new download deletes the previous file.
@@ -39,9 +41,11 @@ Set these as environment variables, for example under `environment` in `compose.
 | `MAX_JOB_FOLDER_BYTES` | 3200000000 | Largest size of all working files of one download |
 | `JOB_TIMEOUT_SECONDS` | 3600 | A download is stopped after this time |
 | `FILE_LIFETIME_SECONDS` | 3600 | A finished file is deleted after this time |
-| `MAX_HEIGHT` | 1080 | Highest video resolution |
+| `MAX_HEIGHT` | 1080 | Highest video resolution, counted on the shorter side |
 | `MP3_BITRATE_KBPS` | 192 | MP3 quality |
-| `DATA_DIR` | `/data` | Folder for temporary files |
+| `DATA_DIR` | `/data` | Folder for temporary files. It must be a mount that the app can write to |
+
+Merging sound and video needs about twice the size of the file. If you raise `MAX_FILE_BYTES`, raise `MAX_JOB_FOLDER_BYTES` to more than twice that value.
 
 The app refuses to start when neither of the first two is set.
 Use `ALLOWED_PRINCIPAL_ID` only behind a login proxy that sets the header itself. Anyone who can reach the app directly can fake it.
