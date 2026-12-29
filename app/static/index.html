@@ -132,21 +132,23 @@ progress:indeterminate::-moz-progress-bar { background: transparent; }
   </form>
   <noscript><p class="message error">This page needs JavaScript.</p></noscript>
 
-  <div class="message" id="message" hidden>
-    <p id="message-text"></p>
-    <button id="reload" type="button" hidden>Reload page</button>
-  </div>
-
-  <section class="job" id="job" aria-label="Current download" hidden>
-    <p class="name" id="name"></p>
-    <p class="state"><span id="state"></span><span id="percent"></span></p>
-    <progress id="progress" max="100" aria-label="Download progress"></progress>
-    <div class="actions" id="actions">
-      <a class="download" id="download">Download file</a>
-      <button id="remove" type="button"></button>
+  <section id="activity" aria-label="Current download" tabindex="-1">
+    <div class="message" id="message" hidden>
+      <p id="message-text"></p>
+      <button id="reload" type="button" hidden>Reload page</button>
     </div>
-    <p class="note" id="keep-open">Keep this page open and in front until the file is downloaded.</p>
-    <p class="note" id="replace">Starting another download deletes this file.</p>
+
+    <div class="job" id="job" hidden>
+      <p class="name" id="name"></p>
+      <p class="state"><span id="state"></span><span id="percent"></span></p>
+      <progress id="progress" max="100" aria-label="Download progress"></progress>
+      <div class="actions" id="actions">
+        <a class="download" id="download">Download file</a>
+        <button id="remove" type="button"></button>
+      </div>
+      <p class="note" id="keep-open">Keep this page open and in front until the file is downloaded.</p>
+      <p class="note" id="replace">Starting another download deletes this file.</p>
+    </div>
   </section>
 
   <p class="announcer" id="announcer" role="status"></p>
@@ -156,8 +158,11 @@ progress:indeterminate::-moz-progress-bar { background: transparent; }
 
 const RUNNING_INTERVAL = 2000;
 const READY_INTERVAL = 30000;
-const REQUEST_TIMEOUT = 15000;
-const MAX_FAILURES = 5;
+// With the longest wait before it, a poll that gets no answer still fits into 30 seconds.
+const POLL_TIMEOUT = 15000;
+const MAX_RETRY_DELAY = 15000;
+const ACTION_TIMEOUT = 60000;
+const STORAGE_KEY = "job";
 
 const STATES = {
   queued: "Starting",
@@ -166,29 +171,43 @@ const STATES = {
   ready: "Ready",
 };
 
+const NONE = { text: "" };
+const LOST = { text: "The connection to the server was lost. Still trying.", error: true };
+const LOGIN = {
+  text: "Your login may have expired. Reload the page to sign in again.",
+  error: true,
+  reload: true,
+};
+
 const $ = (id) => document.getElementById(id);
 const form = $("form");
 const urlBox = $("url");
 
 let job = null;
 let busy = false; // a start or delete request is on its way
-let message = { text: "" };
+let message = NONE; // about the last action
+let trouble = NONE; // LOST or LOGIN, shown instead of the message
+let polling = null; // the AbortController of the only poll loop
 let timer;
 let failures = 0;
 
 class LoginError extends Error {}
+class ServerError extends Error {}
 
 const isRunning = () => job !== null && job.state !== "ready" && job.state !== "failed";
 
 function render() {
+  const focused = document.activeElement;
+
   for (const button of form.querySelectorAll("button")) {
-    button.disabled = busy || isRunning();
+    button.disabled = busy || isRunning() || trouble === LOGIN;
   }
 
-  $("message").hidden = !message.text;
-  $("message-text").textContent = message.text;
-  $("message-text").classList.toggle("error", Boolean(message.error));
-  $("reload").hidden = !message.reload;
+  const shown = trouble.text ? trouble : message;
+  $("message").hidden = !shown.text;
+  $("message-text").textContent = shown.text;
+  $("message-text").classList.toggle("error", Boolean(shown.error));
+  $("reload").hidden = !shown.reload;
 
   $("job").hidden = job === null;
   let state = "";
@@ -217,120 +236,190 @@ function render() {
       $("download").href = `/jobs/${job.id}/file`;
     }
     $("remove").textContent = ready ? "Delete file" : "Cancel";
+    $("remove").disabled = trouble === LOGIN;
     $("keep-open").hidden = failed;
     $("replace").hidden = !ready;
   }
 
   // Only when it changed, or a screen reader could repeat it on every poll.
-  const news = [message.text, state].filter(Boolean).join(" ");
+  const news = [shown.text, state].filter(Boolean).join(" ");
   if ($("announcer").textContent !== news) {
     $("announcer").textContent = news;
   }
-}
 
-async function request(path, options) {
-  // An expired login answers with a redirect to another site, which a script cannot follow.
-  const response = await fetch(path, { redirect: "manual", ...options });
-  if (response.type === "opaqueredirect" || response.status === 401 || response.status === 403) {
-    throw new LoginError();
-  }
-  if (response.status >= 500) {
-    throw new Error("server error");
-  }
-  return response;
-}
-
-function explain(error, otherwise) {
-  message = error instanceof LoginError
-    ? { text: "Your login may have expired. Reload the page to sign in again.", error: true, reload: true }
-    : { text: otherwise, error: true };
-}
-
-// The address keeps the ID, so that a reload finds the job again.
-function follow(next) {
-  clearTimeout(timer);
-  job = next;
-  failures = 0;
-  history.replaceState(null, "", location.pathname + (job ? `#${job.id}` : ""));
-  render();
-  if (job && job.state !== "failed") {
-    poll();
+  // Otherwise a keyboard user would start again at the top of the page.
+  if (focused && (focused.disabled || focused.getClientRects().length === 0)) {
+    $("activity").focus({ preventScroll: true });
   }
 }
 
-async function poll() {
-  const { id } = job;
-  let response;
-  let latest;
-  let problem;
+async function request(path, options, timeout, controller = new AbortController()) {
+  const limit = setTimeout(() => controller.abort(), timeout);
   try {
-    response = await request(`/jobs/${id}`, { signal: AbortSignal.timeout(REQUEST_TIMEOUT) });
-    latest = await response.json();
+    // An expired login answers with a redirect to another site, which a script cannot follow.
+    const response = await fetch(path, {
+      redirect: "manual",
+      signal: controller.signal,
+      ...options,
+    });
+    if (response.type === "opaqueredirect" || response.status === 401 || response.status === 403) {
+      throw new LoginError();
+    }
+    if (response.status >= 500) {
+      throw new ServerError();
+    }
+    // Fails for a page that is not from this app, such as a "not available" page in front of it.
+    const body = response.status === 204 ? null : await response.json();
+    return { status: response.status, body };
+  } finally {
+    clearTimeout(limit);
+  }
+}
+
+function explain(error) {
+  if (error instanceof LoginError) {
+    trouble = LOGIN;
+    message = NONE;
+  } else if (error instanceof ServerError) {
+    message = { text: "The server had a problem. Please try again.", error: true };
+  } else {
+    message = { text: "The server could not be reached. Please try again.", error: true };
+  }
+}
+
+// Kept twice, because the sign-in page can lose the part of the address after "#".
+function remember(id) {
+  history.replaceState(null, "", location.pathname + (id ? `#${id}` : ""));
+  try {
+    if (id) {
+      sessionStorage.setItem(STORAGE_KEY, id);
+    } else {
+      sessionStorage.removeItem(STORAGE_KEY);
+    }
+  } catch {
+    // Storage can be switched off in the browser. The address still has the ID.
+  }
+}
+
+function recall() {
+  let stored = null;
+  try {
+    stored = sessionStorage.getItem(STORAGE_KEY);
+  } catch {
+    // See remember().
+  }
+  return [location.hash.slice(1), stored].find((id) => /^[0-9a-f]{32}$/.test(id));
+}
+
+function follow(next) {
+  job = next;
+  remember(job && job.id);
+  render();
+  poll();
+}
+
+function stopPolling() {
+  clearTimeout(timer);
+  if (polling) {
+    polling.abort();
+    polling = null;
+  }
+}
+
+// Replaces the loop that is already there, so there is never more than one.
+async function poll() {
+  stopPolling();
+  if (!job || job.state === "failed" || trouble === LOGIN) {
+    return;
+  }
+  const mine = new AbortController();
+  polling = mine;
+  let answer = null;
+  let problem = null;
+  try {
+    answer = await request(`/jobs/${job.id}`, {}, POLL_TIMEOUT, mine);
   } catch (error) {
     problem = error;
   }
-  if (!job || job.id !== id) {
-    return; // cancelled or replaced in the meantime
+  if (polling !== mine) {
+    return;
   }
 
-  if (problem) {
-    retryOrStop(problem);
-  } else if (response.ok) {
+  if (problem instanceof LoginError) {
+    trouble = LOGIN;
+    render();
+  } else if (answer && answer.status === 200) {
     failures = 0;
-    job = latest;
+    trouble = NONE;
+    job = answer.body;
+    if (message.whileRunning && !isRunning()) {
+      message = NONE;
+    }
     render();
     if (job.state !== "failed") {
       timer = setTimeout(poll, isRunning() ? RUNNING_INTERVAL : READY_INTERVAL);
     }
-  } else {
+  } else if (answer && answer.status === 404) {
+    failures = 0;
+    trouble = NONE;
     message = {
       text: "This download is no longer on the server. It expired, or the server restarted. Please start it again.",
       error: true,
     };
     follow(null);
+  } else {
+    // Never gives up: these requests also keep the server from being stopped during a job.
+    failures += 1;
+    trouble = LOST;
+    render();
+    timer = setTimeout(poll, Math.min(failures * RUNNING_INTERVAL, MAX_RETRY_DELAY));
   }
 }
 
-function retryOrStop(problem) {
-  failures += 1;
-  if (!(problem instanceof LoginError) && failures < MAX_FAILURES) {
-    timer = setTimeout(poll, failures * RUNNING_INTERVAL);
-    return;
+function pollAtOnce() {
+  if (document.visibilityState === "visible") {
+    poll();
   }
-  explain(problem, "The connection to the server was lost. Reload the page to check again.");
-  message.reload = true;
-  if (isRunning()) {
-    job = null; // the address still has the ID for the reload
-  }
+}
+
+function beginAction(text) {
+  stopPolling();
+  job = null;
+  busy = true;
+  failures = 0;
+  trouble = NONE;
+  message = { text };
   render();
 }
 
 async function start(format) {
   const earlier = job && job.state === "ready" ? job : null;
   let next = earlier;
-  clearTimeout(timer);
-  job = null;
-  busy = true;
-  message = { text: "Starting" };
-  render();
+  beginAction("Starting");
+  // A Safari button is not focused by a click, so render() cannot see that it was used.
+  if (document.activeElement !== urlBox) {
+    $("activity").focus({ preventScroll: true });
+  }
   try {
-    const response = await request("/jobs", {
+    const { status, body } = await request("/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url: urlBox.value, format }),
-    });
-    const answer = await response.json();
-    if (response.ok) {
-      next = answer;
-      message = { text: "" };
-    } else if (response.status === 409) {
-      next = { id: answer.id, state: "queued", percent: null };
-      message = { text: "Another download was already running, so this page shows that one." };
+    }, ACTION_TIMEOUT);
+    if (status === 202) {
+      next = body;
+      message = NONE;
+    } else if (status === 409) {
+      next = { id: body.id, state: "queued", percent: null };
+      message = {
+        text: "Another download was already running, so this page shows that one.",
+        whileRunning: true,
+      };
     } else {
-      message = { text: answer.message, error: true };
+      message = { text: body.message, error: true };
     }
   } catch (error) {
-    explain(error, "The server could not be reached. Please try again.");
+    explain(error);
   }
   busy = false;
   follow(next);
@@ -340,32 +429,38 @@ async function remove() {
   const earlier = job;
   const ready = earlier.state === "ready";
   let next = earlier;
-  clearTimeout(timer);
-  job = null;
-  busy = true;
-  message = { text: ready ? "Deleting" : "Cancelling" };
-  render();
+  beginAction(ready ? "Deleting" : "Cancelling");
   try {
-    await request(`/jobs/${earlier.id}`, { method: "DELETE" });
+    await request(`/jobs/${earlier.id}`, { method: "DELETE" }, ACTION_TIMEOUT);
     next = null; // a 404 means that it is gone already
     message = { text: ready ? "File deleted." : "Download cancelled." };
   } catch (error) {
-    explain(error, "The server could not be reached. Please try again.");
+    explain(error);
   }
   busy = false;
   follow(next);
-  urlBox.focus();
+}
+
+function clearMessage() {
+  if (!busy) {
+    message = NONE;
+    render();
+  }
 }
 
 form.addEventListener("submit", (event) => {
   event.preventDefault();
   start(event.submitter ? event.submitter.value : "mp4");
 });
+urlBox.addEventListener("input", clearMessage);
+$("download").addEventListener("click", clearMessage);
 $("remove").addEventListener("click", remove);
 $("reload").addEventListener("click", () => location.reload());
+window.addEventListener("online", pollAtOnce);
+document.addEventListener("visibilitychange", pollAtOnce);
 
-const savedId = location.hash.slice(1);
-if (/^[0-9a-f]{32}$/.test(savedId)) {
+const savedId = recall();
+if (savedId) {
   follow({ id: savedId, state: "queued", percent: null });
 } else {
   render();
