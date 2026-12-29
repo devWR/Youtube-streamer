@@ -1,0 +1,44 @@
+from app.errors import MESSAGES, DownloadError, ErrorCode
+
+SPEC_CODES = {
+    "blocked",
+    "private_or_login",
+    "unavailable",
+    "live",
+    "playlist",
+    "drm",
+    "too_large",
+    "unsupported_site",
+    "address_not_allowed",
+    "timeout",
+    "failed",
+}
+
+
+def test_codes_match_the_spec():
+    assert {c.value for c in ErrorCode} == SPEC_CODES
+
+
+def test_every_code_has_a_plain_message():
+    for code in ErrorCode:
+        assert MESSAGES[code].strip()
+        assert "://" not in MESSAGES[code]
+
+
+def test_blocked_message_mentions_address_and_retry():
+    text = MESSAGES[ErrorCode.BLOCKED].lower()
+    assert "address" in text
+    assert "later" in text
+
+
+def test_download_error_carries_code_and_message():
+    err = DownloadError(ErrorCode.TIMEOUT)
+    assert err.code is ErrorCode.TIMEOUT
+    assert err.message == MESSAGES[ErrorCode.TIMEOUT]
+    assert str(err) == MESSAGES[ErrorCode.TIMEOUT]
+
+
+def test_str_never_contains_a_url():
+    err = DownloadError(ErrorCode.FAILED)
+    assert "://" not in str(err)
+    assert "://" not in repr(err)
