@@ -40,10 +40,11 @@ The web app never downloads a video itself. It starts a separate worker process 
 
 ```mermaid
 sequenceDiagram
+    autonumber
     actor User
-    participant Page as Page in the browser
-    participant App as Web app
-    participant Worker as Worker process
+    participant Page as Page (index.html)
+    participant App as Web app (main.py, jobs.py)
+    participant Worker as Worker process (worker.py)
     participant Site as Video site
 
     User->>Page: Paste a link, choose quality, click Video or MP3
@@ -84,7 +85,32 @@ sequenceDiagram
     end
 ```
 
-Every connection of the worker is checked first. Addresses inside a private network are refused, also after a redirect.
+### Which code does what
+
+The numbers are the steps in the diagram. All files are in `app/`.
+
+| Steps | Task | File | Class or function |
+|---|---|---|---|
+| 1, 19, 23 | Form, buttons, progress | `static/index.html` | `start`, `remove`, `download`, `render` |
+| 2, 15, 17, 20, 24 | Receive the requests of the page | `main.py` | `create_app` with one function for each address |
+| 2, 15, 17, 20, 24 | Check login, host name and request size first | `middleware.py` | `GuardMiddleware` |
+| 3 | Check the link | `urls.py` | `normalize_url` |
+| 3, 5 | Allow one job at a time, remove the previous one | `jobs.py` | `JobManager.start` |
+| 4, 21 | Start and stop the worker process | `process.py` | `WorkerProcess` |
+| 6 to 14 | Run one download from start to end | `worker.py` | `run_download` |
+| 6, 7, 11, 13 | Control yt-dlp and ffmpeg | `ytdlp.py` | `Downloader`, `build_options` |
+| 7 | Choose the quality, refuse live or copy-protected videos | `ytdlp.py` | `_format_selector`, `check_video` |
+| 9, 10 | Get the cover image and make it small | `cover.py` | `fetch_cover`, `convert` |
+| 12 | Calculate the progress, stop files that are too large | `worker.py` | `ProgressTracker` |
+| 14 | Turn a problem into a reason for the user | `ytdlp.py`, `errors.py` | `classify`, `MESSAGES` |
+| 8, 10, 12, 14 | Receive news from the worker, enforce the time limit | `jobs.py` | `_JobThread` |
+| 15, 16 | Page asks for the state again and again | `static/index.html` | `poll` |
+| 22 | Create and delete the job folder | `storage.py` | `LocalFileStore` |
+| 24, 25 | Send the file | `main.py` | `JobFile` |
+
+Two files work in the background of all steps: `settings.py` reads the environment variables, and `logs.py` sets up the log output.
+
+Every connection of the worker is checked by `install_resolver_guard` in `urls.py`. Addresses inside a private network are refused, also after a redirect.
 
 ## Settings
 
