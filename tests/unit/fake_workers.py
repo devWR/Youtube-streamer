@@ -49,6 +49,10 @@ def finish(url, fmt, job_dir, settings, events):
     _finish(job_dir, events)
 
 
+def finish_large(url, fmt, job_dir, settings, events):
+    _finish(job_dir, events, 100_000_000)
+
+
 def finish_then_hang(url, fmt, job_dir, settings, events):
     _started(settings)
     _finish(job_dir, events)

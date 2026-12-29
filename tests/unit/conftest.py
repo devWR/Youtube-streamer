@@ -9,13 +9,30 @@ import pytest
 from app.settings import Settings, load_settings
 
 
-def pytest_collection_modifyitems(items):
+def pytest_addoption(parser):
+    parser.addoption(
+        "--require-media", action="store_true", help="fail when a media test is missing or skipped"
+    )
+
+
+def pytest_collection_modifyitems(config, items):
+    media = [item for item in items if item.get_closest_marker("media")]
+    if config.getoption("require_media") and not media:
+        raise pytest.UsageError("no media tests were collected")
     if shutil.which("ffmpeg") and shutil.which("ffprobe"):
         return
-    skip = pytest.mark.skip(reason="ffmpeg is not installed")
-    for item in items:
-        if "media" in item.keywords:
-            item.add_marker(skip)
+    for item in media:
+        item.add_marker(pytest.mark.skip(reason="ffmpeg is not installed"))
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item):
+    report = yield
+    required = item.config.getoption("require_media") and item.get_closest_marker("media")
+    if required and report.skipped:
+        report.outcome = "failed"
+        report.longrepr = "a media test was skipped"
+    return report
 
 
 @dataclass

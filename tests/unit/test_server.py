@@ -3,18 +3,20 @@
 import contextlib
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
 
-import httpx
+import httpx2
 import pytest
 
 OWNER = "0a1b2c3d-aaaa-bbbb-cccc-000000000000"
 
 
 def command(factory):
-    return [sys.executable, "-m", "uvicorn", factory, "--factory", "--port", "0"]
+    options = ["--port", "0", "--timeout-graceful-shutdown", "1"]
+    return [sys.executable, "-m", "uvicorn", factory, "--factory", *options]
 
 
 def environment(tmp_path, **changes):
@@ -55,7 +57,7 @@ def run_job(client, url):
 def test_logs_of_a_whole_job_are_private(tmp_path):
     env = {"ALLOWED_PRINCIPAL_ID": OWNER}
     with server("tests.unit.fake_server:build", tmp_path, **env) as (address, output):
-        with httpx.Client(base_url=address, headers={"X-MS-CLIENT-PRINCIPAL-ID": OWNER}) as client:
+        with httpx2.Client(base_url=address, headers={"X-MS-CLIENT-PRINCIPAL-ID": OWNER}) as client:
             client.get("/")
             client.post("/jobs", json={"url": "ftp://secret-url", "format": "mp4"})
             job = run_job(client, "https://example.com/secret-url")
@@ -70,9 +72,29 @@ def test_logs_of_a_whole_job_are_private(tmp_path):
     assert OWNER not in log
 
 
+def test_stop_during_a_file_download_is_clean_and_private(tmp_path):
+    with server("tests.unit.fake_server:build_large", tmp_path, ALLOW_ANONYMOUS="true") as running:
+        address, output = running
+        with httpx2.Client(base_url=address) as client:
+            job = run_job(client, "https://example.com/secret-url")
+            with client.stream("GET", f"/jobs/{job['id']}/file") as response:
+                chunks = response.iter_raw()  # kept, because dropping it ends the download
+                next(chunks)
+                os.kill(int(re.search(r"server process \[(\d+)\]", output())[1]), signal.SIGTERM)
+                deadline = time.monotonic() + 10
+                while "Finished server process" not in output():
+                    assert time.monotonic() < deadline, output()
+                    time.sleep(0.05)
+    log = output()
+    assert "Waiting for connections to close" in log
+    assert log.count("job removed") == 1
+    assert "secret" not in log
+    assert "Traceback" not in log
+
+
 def test_real_entry_point_runs_the_real_worker(tmp_path):
     with server("app.main:build", tmp_path, ALLOW_ANONYMOUS="true") as (address, output):
-        with httpx.Client(base_url=address) as client:
+        with httpx2.Client(base_url=address) as client:
             job = run_job(client, "http://secret-host.invalid/secret-url")
             assert job["state"] == "failed"
     log = output()
@@ -98,5 +120,5 @@ def test_missing_setting_ends_the_process_with_one_line(tmp_path):
 @pytest.mark.parametrize("path", ["/", "/jobs/a"])
 def test_real_entry_point_checks_the_login(path, tmp_path):
     with server("app.main:build", tmp_path, ALLOWED_PRINCIPAL_ID=OWNER) as (address, _):
-        assert httpx.get(address + path).status_code == 403
-        assert httpx.get(address + "/healthz").status_code == 200
+        assert httpx2.get(address + path).status_code == 403
+        assert httpx2.get(address + "/healthz").status_code == 200

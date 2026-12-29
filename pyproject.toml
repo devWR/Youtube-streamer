@@ -11,7 +11,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "httpx>=0.27",
+    "httpx2>=2.18",
     "pytest>=8",
     "ruff>=0.6",
 ]
@@ -32,7 +32,7 @@ markers = ["media: needs ffmpeg installed"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-extend-exclude = ["docs"]
+extend-exclude = ["docs", ".superpowers"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]

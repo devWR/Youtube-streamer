@@ -11,8 +11,12 @@ from app.storage import LocalFileStore
 from tests.unit import fake_workers
 
 
-def build():
+def build(target=fake_workers.finish):
     configure_logging(sys.stderr)
     settings = load_settings(os.environ)
     store = LocalFileStore(settings.data_dir)
-    return create_app(settings, JobManager(settings, store, fake_workers.finish))
+    return create_app(settings, JobManager(settings, store, target))
+
+
+def build_large():
+    return build(fake_workers.finish_large)
