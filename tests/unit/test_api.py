@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import dataclasses
 import functools
@@ -8,6 +9,7 @@ import subprocess
 import time
 from html.parser import HTMLParser
 
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 
@@ -21,6 +23,7 @@ URL = "https://example.com/secret-url"
 BODY = {"url": URL, "format": "mp4"}
 OWNER = "0a1b2c3d-aaaa-bbbb-cccc-000000000000"
 LOGIN = "X-MS-CLIENT-PRINCIPAL-ID"
+LOCAL = "http://localhost:8000"
 
 
 @pytest.fixture
@@ -31,7 +34,7 @@ def make(settings):
         changed = dataclasses.replace(settings, **changes)
         store = LocalFileStore(changed.data_dir)
         manager = JobManager(changed, store, target, poll_interval=0.02)
-        client = TestClient(create_app(changed, manager))
+        client = TestClient(create_app(changed, manager), base_url=LOCAL)
         client.manager = manager
         client.__enter__()
         clients.append(client)
@@ -165,7 +168,7 @@ def test_wrong_method(make):
 
 def test_the_manager_is_shut_down_with_the_app(settings):
     manager = JobManager(settings, LocalFileStore(settings.data_dir), workers.sleep)
-    with TestClient(create_app(settings, manager)) as client:
+    with TestClient(create_app(settings, manager), base_url=LOCAL) as client:
         client.post("/jobs", json=BODY)
     assert multiprocessing.active_children() == []
     with pytest.raises(RuntimeError):
@@ -224,9 +227,12 @@ def test_bad_body_is_refused_without_repeating_it(body, strict):
     assert "secret" not in response.text
 
 
-def test_longest_url_is_accepted(make):
-    url = "https://example.com/".ljust(4096, "a")
-    assert make().post("/jobs", json={"url": url, "format": "mp4"}).status_code == 202
+@pytest.mark.parametrize("letter", ["a", "\u3042"])
+def test_longest_url_is_accepted(letter, make):
+    url = "https://example.com/".ljust(4096, letter)
+    body = json.dumps({"url": url, "format": "mp4"}, ensure_ascii=False).encode()
+    headers = {"content-type": "application/json"}
+    assert make().post("/jobs", content=body, headers=headers).status_code == 202
 
 
 @pytest.mark.parametrize(
@@ -388,6 +394,184 @@ def test_owner_is_let_in(sent, allowed, make):
 def test_health_needs_no_login(make):
     response = make(allowed_principal_id=OWNER).get("/healthz")
     assert (response.status_code, response.json()) == (200, {"status": "ok"})
+
+
+# --- host name ---
+
+
+async def call(app, headers, method="GET", path="/", chunks=(b"",)):
+    """Sends exactly these headers, which a real client would not allow. Counts the body reads."""
+    messages = [{"type": "http.request", "body": c, "more_body": True} for c in chunks]
+    messages[-1]["more_body"] = False
+    sent, reads = [], 0
+
+    async def receive():
+        nonlocal reads
+        reads += 1
+        return messages[reads - 1] if reads <= len(messages) else {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": method, "path": path, "raw_path": path.encode()}
+    scope |= {"query_string": b"", "headers": headers, "http_version": "1.1", "root_path": ""}
+    scope |= {"scheme": "http", "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 8000)}
+    await app(scope, receive, send)
+    body = b"".join(m.get("body", b"") for m in sent[1:])
+    return httpx2.Response(sent[0]["status"], headers=sent[0]["headers"], content=body), reads
+
+
+def hosts(*values):
+    return [(b"host", value) for value in values]
+
+
+FOREIGN_HOSTS = [
+    [],
+    hosts(b""),
+    hosts(b"evil.example"),
+    hosts(b"evil.example:8000"),
+    hosts(b"localhost.evil.example"),
+    hosts(b"evil.localhost"),
+    hosts(b"localhost."),
+    hosts(b"localhost:"),
+    hosts(b"localhost:80x"),
+    hosts(b"localhost:8000:8000"),
+    hosts(b"localhost, evil.example"),
+    hosts(b"evil@localhost"),
+    hosts(b" localhost"),
+    hosts(b"localhost\n"),
+    hosts(b"127.0.0.2"),
+    hosts(b"127.1"),
+    hosts(b"0.0.0.0:8000"),
+    hosts(b"192.168.1.2:8000"),
+    hosts(b"::1"),
+    hosts(b"[::1"),
+    hosts(b"[::2]:8000"),
+    hosts("loc\u00e4lhost".encode()),
+    hosts("local\u017fost".encode()),
+    hosts(b"localhost", b"localhost"),
+    hosts(b"localhost", b"evil.example"),
+    hosts(b"evil.example", b"localhost"),
+    [
+        *hosts(b"evil.example"),
+        (b"x-forwarded-host", b"localhost"),
+        (b"origin", b"http://localhost"),
+    ],
+]
+
+
+@pytest.mark.parametrize("headers", FOREIGN_HOSTS)
+def test_foreign_host_is_refused_without_a_login(headers, make):
+    """Another website can point its own name to this computer (DNS rebinding)."""
+    response, reads = asyncio.run(call(make().app, headers))
+    assert_error(response, 421, "wrong_host")
+    assert_security_headers(response)
+    assert "evil" not in response.text
+    assert reads == 0
+
+
+@pytest.mark.parametrize("host", ["localhost", "LocalHost", "127.0.0.1", "[::1]"])
+@pytest.mark.parametrize("port", ["", ":80", ":8000", ":65535"])
+def test_local_host_is_accepted(host, port, make):
+    assert make().get("/", headers={"host": host + port}).status_code == 200
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "OPTIONS", "POST", "PUT", "DELETE", "TRACE"])
+@pytest.mark.parametrize("path", ["/", "/jobs", "/jobs/a", "/jobs/a/file", "/unknown", "/healthz/"])
+def test_foreign_host_is_refused_on_every_route(method, path, strict):
+    headers = {"host": "evil.example"}
+    response = strict.request(method, path, headers=headers)
+    assert response.status_code == 421
+    assert_security_headers(response)
+
+
+def test_health_answers_on_any_host(make):
+    response = make().get("/healthz", headers={"host": "10.0.0.4"})
+    assert (response.status_code, response.json()) == (200, {"status": "ok"})
+
+
+def test_host_does_not_matter_with_a_login(make):
+    client = make(allowed_principal_id=OWNER)
+    headers = {"host": "app.example", LOGIN: OWNER}
+    assert client.get("/", headers=headers).status_code == 200
+    assert client.post("/jobs", json=BODY, headers=headers).status_code == 202
+    assert_error(client.get("/", headers={"host": "localhost"}), 403, "forbidden")
+
+
+# --- body size ---
+
+HOST = hosts(b"localhost")
+LIMIT = 16 * 1024
+BODY_ROUTES = [
+    ("POST", "/jobs"),
+    ("GET", "/"),
+    ("DELETE", "/jobs/a"),
+    ("GET", "/healthz"),
+    ("PUT", "/unknown"),
+]
+
+
+@pytest.mark.parametrize(("method", "path"), BODY_ROUTES)
+@pytest.mark.parametrize("size", [LIMIT + 1, 2_000_000_000, 10**30])
+def test_announced_large_body_is_refused_unread(size, method, path, strict):
+    headers = [*HOST, (b"content-length", b"%d" % size), (b"content-type", b"text/plain")]
+    response, reads = asyncio.run(call(strict.app, headers, method, path))
+    assert_error(response, 413, "request_too_large")
+    assert_security_headers(response)
+    assert reads == 0
+
+
+@pytest.mark.parametrize(("method", "path"), BODY_ROUTES)
+def test_large_body_without_a_length_is_refused_early(method, path, strict):
+    headers = [*HOST, (b"transfer-encoding", b"chunked"), (b"content-type", b"application/json")]
+    chunks = [b"x" * 1000] * 5000
+    response, reads = asyncio.run(call(strict.app, headers, method, path, chunks))
+    assert_error(response, 413, "request_too_large")
+    assert_security_headers(response)
+    assert reads == 17
+
+
+@pytest.mark.parametrize("length", [b"5", b"-1", b"abc", b""])
+def test_body_is_counted_whatever_the_length_says(length, strict):
+    headers = [*HOST, (b"content-length", length), (b"content-type", b"application/json")]
+    chunks = [b"x" * LIMIT, b"x"]
+    response, _ = asyncio.run(call(strict.app, headers, "POST", "/jobs", chunks))
+    assert_error(response, 413, "request_too_large")
+
+
+@pytest.mark.parametrize("announced", [True, False])
+def test_body_up_to_the_limit_arrives_whole(announced, make, monkeypatch):
+    client = make()
+    calls, start = [], client.manager.start
+    monkeypatch.setattr(client.manager, "start", lambda *a: calls.append(a) or start(*a))
+    url = "https://example.com/".ljust(4096, "a")
+    body = json.dumps({"url": url, "format": "mp3"}).encode().ljust(LIMIT)
+    chunks = [body[n : n + 1000] for n in range(0, LIMIT, 1000)]
+    headers = {"content-type": "application/json"}
+    content = body if announced else iter(chunks)
+    response = client.post("/jobs", content=content, headers=headers)
+    assert response.status_code == 202
+    assert ("content-length" in response.request.headers) is announced
+    assert calls == [(url, "mp3")]
+
+
+def test_login_is_checked_before_the_body(make):
+    app = make(allowed_principal_id=OWNER).app
+    headers = [*HOST, (b"content-length", b"99999")]
+    response, reads = asyncio.run(call(app, headers, "POST", "/jobs"))
+    assert_error(response, 403, "forbidden")
+    assert reads == 0
+
+
+def test_client_that_leaves_during_the_body_gets_no_answer(strict):
+    async def leave():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        pytest.fail("nobody is there")
+
+    scope = {"type": "http", "method": "POST", "path": "/jobs", "headers": HOST}
+    asyncio.run(strict.app(scope, leave, send))
 
 
 # --- page and headers ---

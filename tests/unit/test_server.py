@@ -4,6 +4,7 @@ import contextlib
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -122,3 +123,50 @@ def test_real_entry_point_checks_the_login(path, tmp_path):
     with server("app.main:build", tmp_path, ALLOWED_PRINCIPAL_ID=OWNER) as (address, _):
         assert httpx2.get(address + path).status_code == 403
         assert httpx2.get(address + "/healthz").status_code == 200
+
+
+def exchange(address, request):
+    """Sends raw bytes and returns the first part of the answer, while the request is open."""
+    host, port = address.removeprefix("http://").split(":")
+    with socket.create_connection((host, int(port)), timeout=10) as connection:
+        connection.sendall(request.replace(b"\n", b"\r\n"))
+        return connection.recv(65536).decode()
+
+
+FOREIGN = [
+    b"GET / HTTP/1.1\nHost: evil.example\n\n",
+    b"GET / HTTP/1.1\nHost: evil.example\nX-Forwarded-Host: localhost\n"
+    b"X-Forwarded-For: 127.0.0.1\nX-Forwarded-Proto: https\nForwarded: host=localhost\n\n",
+    b"GET http://localhost/ HTTP/1.1\nHost: evil.example\n\n",
+    b"GET / HTTP/1.0\n\n",
+    b"HEAD /jobs/a HTTP/1.1\nHost: evil.example\n\n",
+    b"OPTIONS * HTTP/1.1\nHost: evil.example\n\n",
+    b"POST /jobs HTTP/1.1\nHost: evil.example\nUpgrade: h2c\nConnection: upgrade\n\n",
+]
+
+
+def test_foreign_host_and_large_body_over_the_network(tmp_path):
+    with server("app.main:build", tmp_path, ALLOW_ANONYMOUS="true") as (address, output):
+        for request in FOREIGN:
+            assert " 421 " in exchange(address, request).splitlines()[0], request
+        # uvicorn itself refuses these.
+        for headers in (b"", b"Host: localhost\nHost: evil.example\n"):
+            answer = exchange(address, b"GET / HTTP/1.1\n" + headers + b"\n")
+            assert " 400 " in answer.splitlines()[0]
+        # There is no route for these, whatever the name is.
+        upgrade = b"Upgrade: websocket\nConnection: Upgrade\nSec-WebSocket-Version: 13\n"
+        key = b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\n"
+        request = b"GET /jobs/a HTTP/1.1\nHost: evil.example\n" + upgrade + key + b"\n"
+        assert " 403 " in exchange(address, request).splitlines()[0]
+
+        post = b"POST /jobs HTTP/1.1\nHost: localhost\nContent-Type: text/plain\n"
+        length = post + b"Content-Length: 2000000000\n"
+        # The answer comes while the client still has everything to send.
+        assert " 413 " in exchange(address, length + b"\n").splitlines()[0]
+        assert " 413 " in exchange(address, length + b"Expect: 100-continue\n\n").splitlines()[0]
+        chunk = b"4e20\n" + b"x" * 20000 + b"\n"
+        chunked = post + b"Transfer-Encoding: chunked\n\n" + chunk
+        assert " 413 " in exchange(address, chunked).splitlines()[0]
+        assert httpx2.get(address + "/healthz").status_code == 200
+    assert "Traceback" not in output()
+    assert "evil" not in output()
