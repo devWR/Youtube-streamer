@@ -23,7 +23,7 @@ MESSAGES: dict[ErrorCode, str] = {
     ErrorCode.LIVE: "Live and upcoming streams are not supported.",
     ErrorCode.PLAYLIST: "This link is a playlist. Paste the link of a single video.",
     ErrorCode.DRM: "This video is copy-protected and cannot be downloaded.",
-    ErrorCode.NO_AUDIO: "This video has no sound, so it cannot be saved as MP3.",
+    ErrorCode.NO_AUDIO: "No sound was found in this video, so it cannot be saved as MP3.",
     ErrorCode.TOO_LARGE: "This video is too large to download.",
     ErrorCode.UNSUPPORTED_SITE: "This link is not supported. Use a plain http or https video link.",
     ErrorCode.ADDRESS_NOT_ALLOWED: "This link points to a private or internal address.",

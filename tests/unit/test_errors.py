@@ -36,7 +36,7 @@ def test_blocked_message_mentions_address_and_retry():
 
 def test_no_audio_message_names_the_reason():
     text = MESSAGES[ErrorCode("no_audio")]
-    assert "no sound" in text
+    assert text.startswith("No sound was found in this video")
     assert "MP3" in text
 
 
