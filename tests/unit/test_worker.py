@@ -550,15 +550,20 @@ def test_broken_file_is_not_called_silent(site, settings):
     assert events[-1] == Failed(ErrorCode.FAILED)
 
 
-def manifest(site, video_url, audio_url):
+def manifest(site, videos, audio_url):
+    """The videos are given as {(width, height): address}."""
+    representations = "".join(
+        f'''<Representation id="{width}x{height}" codecs="avc1.640028" width="{width}"
+            height="{height}" bandwidth="{width * height}"><BaseURL>{url}</BaseURL>
+          </Representation>'''
+        for (width, height), url in videos.items()
+    )
     return site.add(
         "/v.mpd",
         f"""<?xml version="1.0"?>
         <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"
              mediaPresentationDuration="PT2S"><Period>
-          <AdaptationSet mimeType="video/mp4"><Representation id="v" codecs="avc1.42c00d"
-            width="320" height="240" bandwidth="9000"><BaseURL>{video_url}</BaseURL>
-          </Representation></AdaptationSet>
+          <AdaptationSet mimeType="video/mp4">{representations}</AdaptationSet>
           <AdaptationSet mimeType="audio/mp4"><Representation id="a" codecs="mp4a.40.2"
             bandwidth="1000"><BaseURL>{audio_url}</BaseURL></Representation></AdaptationSet>
         </Period></MPD>""".encode(),
@@ -567,8 +572,25 @@ def manifest(site, video_url, audio_url):
 
 
 @MEDIA
+def test_portrait_video_is_not_reduced(site, settings, sound, tmp_path):
+    videos = {}
+    for width, height in [(360, 640), (608, 1080), (1080, 1920)]:
+        path = tmp_path / f"{width}.mp4"
+        source = f"testsrc=duration=2:size={width}x{height}:rate=10"
+        ffmpeg("-f", "lavfi", "-i", source, *H264, path)
+        videos[width, height] = site.add(f"/{width}.mp4", path.read_bytes())
+    videos[1440, 2560] = site.base + "/too-large.mp4"
+
+    events, _ = run(manifest(site, videos, site.add("/a.m4a", sound)), "mp4", settings)
+    streams = {s["codec_type"]: s for s in probe(events[-1].path)["streams"]}
+    assert (streams["video"]["width"], streams["video"]["height"]) == (1080, 1920)
+    assert streams["audio"]["codec_name"] == "aac"
+    assert "/too-large.mp4" not in site.requests
+
+
+@MEDIA
 def test_separate_parts_are_merged(site, settings, silent_clip, sound):
-    url = manifest(site, site.add("/v.mp4", silent_clip), site.add("/a.m4a", sound))
+    url = manifest(site, {(320, 240): site.add("/v.mp4", silent_clip)}, site.add("/a.m4a", sound))
     events, job_dir = run(url, "mp4", settings)
     assert events[-1] == Done(job_dir / "v.mp4")
     assert codecs(events[-1].path) == ["aac", "h264"]
@@ -578,7 +600,7 @@ def test_separate_parts_are_merged(site, settings, silent_clip, sound):
 @MEDIA
 def test_cap_covers_separate_parts(site, settings, silent_clip, sound):
     cap = len(silent_clip) + len(sound) - 1
-    url = manifest(site, site.add("/v.mp4", silent_clip), site.add("/a.m4a", sound))
+    url = manifest(site, {(320, 240): site.add("/v.mp4", silent_clip)}, site.add("/a.m4a", sound))
     events, _ = run(url, "mp4", dataclasses.replace(settings, file_cap_bytes=cap))
     assert events[-1] == Failed(ErrorCode.TOO_LARGE)
     assert "/a.m4a" in site.requests

@@ -96,20 +96,22 @@ def _is_silent(pp: FFmpegPostProcessor, path: str) -> bool:
 
 
 def _format_selector(fmt: Format, max_height: int) -> str:
-    # "?" keeps formats whose height is unknown, which is normal for direct links.
-    height = f"[height<=?{max_height}]"
+    # "1080p" means the shorter side, which is the width of a portrait video. yt-dlp has no field
+    # for that, so every choice comes twice. "?" keeps formats whose size is unknown, which is
+    # normal for direct links.
+    sizes = [f"[aspect_ratio<1][width<=?{max_height}]", f"[height<=?{max_height}]"]
     if fmt == "mp3":
-        return f"ba/b{height}"
+        # The last choice has no limit, because the picture is thrown away.
+        return "/".join(["ba", *(f"b{size}" for size in sizes), "b"])
     h264, aac = "[vcodec~='^(avc|h264)']", "[acodec~='^(mp4a|aac)']"
-    return "/".join(
-        [
-            f"bv*{h264}{height}+ba{aac}",
-            f"b{h264}{aac}{height}",
-            f"bv*{height}+ba",
-            f"b{height}",
-            f"bv*{height}",
-        ]
-    )
+    choices = [
+        f"bv*{h264}{{size}}+ba{aac}",
+        f"b{h264}{aac}{{size}}",
+        "bv*{size}+ba",
+        "b{size}",
+        "bv*{size}",
+    ]
+    return "/".join(choice.replace("{size}", size) for choice in choices for size in sizes)
 
 
 def _ffmpeg_input_args() -> dict[str, list[str]]:

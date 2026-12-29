@@ -1,3 +1,4 @@
+import dataclasses
 import sys
 from pathlib import Path
 
@@ -76,6 +77,58 @@ def test_mp4_format_choice(formats, expected, settings):
     assert pick("mp4", formats, settings) == expected
 
 
+def h264(width, height):
+    return fmt(f"h264-{width}x{height}", vcodec="avc1.640028", width=width, height=height)
+
+
+def vp9(width, height):
+    return fmt(f"vp9-{width}x{height}", vcodec="vp9", width=width, height=height, ext="webm")
+
+
+def both(width, height):
+    codecs = {"vcodec": "avc1.640028", "acodec": "mp4a.40.2"}
+    return fmt(f"both-{width}x{height}", width=width, height=height, **codecs)
+
+
+PORTRAIT = [h264(360, 640), h264(480, 854), h264(720, 1280), h264(1080, 1920)]
+LANDSCAPE = [h264(640, 360), h264(1280, 720), h264(1920, 1080), h264(3840, 2160)]
+
+
+@pytest.mark.parametrize(
+    ("formats", "expected"),
+    [
+        ([*PORTRAIT, AAC], "h264-1080x1920+aac"),
+        ([*PORTRAIT, h264(1440, 2560), AAC], "h264-1080x1920+aac"),
+        ([*PORTRAIT, vp9(1080, 1920), vp9(2160, 3840), AAC, OPUS], "h264-1080x1920+aac"),
+        ([vp9(720, 1280), vp9(1080, 1920), vp9(1440, 2560), OPUS], "vp9-1080x1920+opus-160"),
+        ([both(360, 640), both(720, 1280)], "both-720x1280"),
+        ([both(1080, 1920), both(1440, 2560)], "both-1080x1920"),
+        (PORTRAIT, "h264-1080x1920"),
+        ([*LANDSCAPE, AAC], "h264-1920x1080+aac"),
+        ([vp9(1920, 1080), vp9(2560, 1440), OPUS], "vp9-1920x1080+opus-160"),
+        ([both(1280, 720), both(2560, 1440)], "both-1280x720"),
+        # Wider than 1080p, and not refused for it.
+        ([h264(2560, 1080), h264(3440, 1440), AAC], "h264-2560x1080+aac"),
+        ([h264(720, 720), h264(1080, 1080), h264(1440, 1440), AAC], "h264-1080x1080+aac"),
+    ],
+)
+def test_the_limit_applies_to_the_shorter_side(formats, expected, settings):
+    assert pick("mp4", formats, settings) == expected
+
+
+@pytest.mark.parametrize("size", [(1440, 2560), (2560, 1440), (1440, 1440)])
+def test_mp4_never_exceeds_the_limit_in_any_shape(size, settings):
+    formats = [h264(*size), vp9(*size), both(*size), AAC]
+    with pytest.raises(ExtractorError, match="Requested format is not available"):
+        pick("mp4", formats, settings)
+
+
+def test_the_limit_is_the_setting(settings):
+    small = dataclasses.replace(settings, max_height=480)
+    assert pick("mp4", [*PORTRAIT, AAC], small) == "h264-480x854+aac"
+    assert pick("mp4", [*LANDSCAPE, AAC], small) == "h264-640x360+aac"
+
+
 def test_mp4_never_exceeds_the_height_limit(settings):
     with pytest.raises(ExtractorError, match="Requested format is not available"):
         pick("mp4", [H264_2160, VP9_2160, AAC], settings)
@@ -86,6 +139,11 @@ def test_mp4_never_exceeds_the_height_limit(settings):
     [
         ([H264_1080, AAC], "aac"),
         ([fmt("both", vcodec="avc1", acodec="mp4a", height=720)], "both"),
+        ([both(720, 1280), both(1440, 2560)], "both-720x1280"),
+        # The picture is thrown away, so its size must not cost the user the sound.
+        ([both(2560, 1440)], "both-2560x1440"),
+        ([both(1440, 2560)], "both-1440x2560"),
+        ([both(1280, 720), both(2560, 1440)], "both-1280x720"),
     ],
 )
 def test_mp3_format_choice(formats, expected, settings):
@@ -117,11 +175,6 @@ def test_only_images_elsewhere_is_unavailable(settings):
     with pytest.raises(ExtractorError) as caught:
         pick("mp4", [STORYBOARD], settings, extractor_key="Other")
     assert classify(caught.value) == ErrorCode.UNAVAILABLE
-
-
-def test_every_mp4_alternative_has_the_height_limit(settings):
-    for alternative in options("mp4", settings)["format"].split("/"):
-        assert "[height<=?1080]" in alternative
 
 
 def test_mp3_postprocessors(settings):
