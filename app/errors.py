@@ -37,3 +37,7 @@ class DownloadError(Exception):
         self.code = code
         self.message = MESSAGES[code]
         super().__init__(self.message)
+
+    def __reduce__(self):
+        # The default would replay the message, which is not a valid code.
+        return (DownloadError, (self.code,))

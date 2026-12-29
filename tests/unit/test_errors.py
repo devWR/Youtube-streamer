@@ -1,3 +1,5 @@
+import pickle
+
 from app.errors import MESSAGES, DownloadError, ErrorCode
 
 SPEC_CODES = {
@@ -42,3 +44,10 @@ def test_str_never_contains_a_url():
     err = DownloadError(ErrorCode.FAILED)
     assert "://" not in str(err)
     assert "://" not in repr(err)
+
+
+def test_download_error_survives_pickling():
+    err = pickle.loads(pickle.dumps(DownloadError(ErrorCode.BLOCKED)))
+    assert isinstance(err, DownloadError)
+    assert err.code is ErrorCode.BLOCKED
+    assert str(err) == MESSAGES[ErrorCode.BLOCKED]
