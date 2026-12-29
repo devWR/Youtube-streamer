@@ -120,6 +120,13 @@ def create_app(settings: Settings, manager: JobManager) -> FastAPI:
         if not manager.cancel(job_id):
             raise HTTPException(404)
 
+    @app.get("/jobs/{job_id}/image")
+    def job_image(job_id: str) -> Response:
+        image = _find(manager, job_id).image
+        if image is None:
+            raise HTTPException(404)
+        return Response(image, media_type="image/jpeg")
+
     @app.get("/jobs/{job_id}/file")
     def job_file(job_id: str) -> Response:
         job = _find(manager, job_id)
@@ -148,6 +155,8 @@ def _job_json(job: Job) -> dict:
         "file_name": job.path and _valid_text(job.path.name),
         "resolution": job.resolution,
         "size": job.size,
+        "duration": job.duration,
+        "has_image": job.image is not None,
         "error": job.error and {"code": job.error, "message": MESSAGES[job.error]},
     }
 
@@ -168,6 +177,7 @@ def _content_policy(page: str) -> str:
             f"script-src 'sha256-{digest('script')}'",
             f"style-src 'sha256-{digest('style')}'",
             "connect-src 'self'",
+            "img-src 'self'",
             "base-uri 'none'",
             "form-action 'none'",
             "frame-ancestors 'none'",

@@ -5,7 +5,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -13,7 +13,7 @@ from app.errors import ErrorCode
 from app.process import WorkerProcess
 from app.settings import Settings
 from app.storage import FileStore
-from app.worker import Done, Failed, Progress, run_download
+from app.worker import Details, Done, Failed, Progress, run_download
 from app.ytdlp import Format, Quality
 
 log = logging.getLogger(__name__)
@@ -29,6 +29,8 @@ class Job:
     error: ErrorCode | None = None
     resolution: str | None = None
     size: int | None = None
+    duration: int | None = None
+    image: bytes | None = field(default=None, repr=False)
 
     @property
     def finished(self) -> bool:
@@ -219,6 +221,8 @@ class _JobThread(threading.Thread):
                 event = Failed(ErrorCode.FAILED)
             if isinstance(event, Progress):
                 self._show(event)
+            elif isinstance(event, Details):
+                self.job = replace(self.job, duration=event.duration, image=event.image)
             elif isinstance(event, Done | Failed):
                 worker.wait_for_exit()
                 return event if isinstance(event, Done) else event.code

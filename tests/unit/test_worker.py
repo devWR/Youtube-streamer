@@ -6,6 +6,7 @@ import queue
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -14,9 +15,10 @@ from yt_dlp.postprocessor import get_postprocessor
 from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
 from yt_dlp.utils import PostProcessingError
 
-from app import worker
+from app import cover, worker
 from app.errors import DownloadError, ErrorCode
 from app.worker import (
+    Details,
     Done,
     Failed,
     Progress,
@@ -40,6 +42,7 @@ def run(url, fmt, settings, guard=no_guard, quality="best"):
     received = []
     while not events.empty():
         received.append(events.get())
+    received = [e for e in received if not isinstance(e, Details)]
     assert [type(e) for e in received[:-1]] == [Progress] * (len(received) - 1)
     assert isinstance(received[-1], Done | Failed)
     percents = [e.percent for e in received[:-1] if e.percent is not None]
@@ -368,6 +371,57 @@ def test_bad_cover_url_does_not_stop_the_download(cover, site, settings, tmp_pat
     assert files(tmp_path) == ["My song (1).mp4"]
 
 
+def details(url, settings, fmt="mp4"):
+    events = queue.Queue()
+    run_download(url, fmt, "best", settings.data_dir / "job", settings, events, guard=no_guard)
+    received = [events.get() for _ in range(events.qsize())]
+    assert isinstance(received[-1], Done)
+    return [e for e in received if isinstance(e, Details)]
+
+
+@pytest.mark.parametrize("image", [None, *BAD_COVERS, "file:///etc/hosts", "data:image/png,x"])
+def test_no_usable_image_does_not_stop_the_download(image, site, settings):
+    media = site.add("/clip.mp4", b"x" * 100)
+    assert details(page(site, media, image), settings) == [Details(None)]
+
+
+def test_large_image_is_not_downloaded_completely(site, settings, monkeypatch):
+    monkeypatch.setattr(cover, "convert", lambda data: pytest.fail("converted"))
+    monkeypatch.setattr(cover, "_MAX_BYTES", 1000)
+    image = site.add("/cover.jpg", b"x" * 1001, "image/jpeg")
+    media = site.add("/clip.mp4", b"x" * 100)
+    assert details(page(site, media, image), settings) == [Details(None)]
+
+
+def test_slow_image_is_given_up(site, settings, monkeypatch):
+    """A server that sends one byte from time to time never runs into a network timeout."""
+    monkeypatch.setattr(cover, "_MAX_SECONDS", 0.3)
+    media = site.add("/clip.mp4", b"x" * 100)
+    image = site.add("/cover.jpg", b"x" * 1000, "image/jpeg", delay=0.05)
+    started = time.monotonic()
+    assert details(page(site, media, image), settings) == [Details(None)]
+    assert time.monotonic() - started < 10
+    assert "/cover.jpg" in site.requests
+
+
+def test_image_order():
+    def thumb(name, width=None):
+        return {"url": name, "width": width}
+
+    known = [thumb("a", 168), thumb("b", 336), thumb("c", 480), thumb("d", 1280)]
+    assert cover._candidates([thumb("x"), *known, thumb("y")]) == ["b", "c", "d"]
+    assert cover._candidates([thumb("a", 168), thumb("x"), thumb("y")]) == ["y", "x", "a"]
+    assert cover._candidates([]) == []
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(634.6, 635), (0, None), (-5, None), (None, None), (float("nan"), None), (1e300, None)],
+)
+def test_length(value, expected):
+    assert worker._duration({"duration": value}) == expected
+
+
 def test_cleanup_continues_after_an_error(tmp_path, monkeypatch):
     for name in ("a", "b", "c", "keep"):
         (tmp_path / name).write_text("x")
@@ -612,6 +666,51 @@ def test_silent_clip(site, settings, silent_clip):
 def test_broken_file_is_not_called_silent(site, settings):
     events, _ = run(site.add("/clip.mp4", b"x" * 5000), "mp3", settings)
     assert events[-1] == Failed(ErrorCode.FAILED)
+
+
+@MEDIA
+@pytest.mark.parametrize("kind", ["jpg", "png", "webp", "gif"])
+@pytest.mark.parametrize("fmt", ["mp4", "mp3"])
+def test_image_becomes_a_small_jpeg(kind, fmt, site, settings, clip, tmp_path):
+    source = tmp_path / f"cover.{kind}"
+    ffmpeg("-f", "lavfi", "-i", "color=red:size=1280x720", "-frames:v", 1, source)
+    # The type that the site tells does not matter.
+    image = site.add("/cover", source.read_bytes(), "text/html")
+    first, second = details(page(site, site.add("/clip.mp4", clip), image), settings, fmt)
+    assert first.image is None
+    result = tmp_path / "result.jpg"
+    result.write_bytes(second.image)
+    (stream,) = probe(result)["streams"]
+    assert (stream["codec_name"], stream["width"], stream["height"]) == ("mjpeg", 320, 180)
+
+
+@MEDIA
+@pytest.mark.parametrize("size", ["4000x20", "20x4000", "64x64"])
+def test_odd_image_shapes_stay_inside_the_box(size, tmp_path):
+    source, result = tmp_path / "cover.png", tmp_path / "result.jpg"
+    ffmpeg("-f", "lavfi", "-i", f"color=red:size={size}", "-frames:v", 1, source)
+    result.write_bytes(cover.convert(source.read_bytes()))
+    (stream,) = probe(result)["streams"]
+    assert 0 < stream["width"] <= 320
+    assert 0 < stream["height"] <= 320
+
+
+@MEDIA
+def test_what_is_not_a_plain_image_is_refused(site, clip, tmp_path):
+    huge = tmp_path / "huge.png"
+    ffmpeg("-f", "lavfi", "-i", "color=red:size=9000x9000", "-frames:v", 1, huge)
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg"><image href="{site.base}/x"/></svg>'
+    inputs = [clip, huge.read_bytes(), svg.encode(), concat(site.base + "/x"), b"", b"x" * 5000]
+    inputs.append(playlist(site.base + "/x"))
+    assert [cover.convert(data) for data in inputs] == [None] * len(inputs)
+    assert site.requests == []
+
+
+@MEDIA
+def test_image_on_a_refused_address(site, clip, tmp_path):
+    redirect = site.add("/a.jpg", status=302, location="http://10.0.0.1/a.jpg")
+    assert run_guarded(page(site, site.add("/clip.mp4", clip), redirect), tmp_path) == ["Done", ""]
+    assert "/a.jpg" in site.requests
 
 
 def manifest(site, videos, audio_url):

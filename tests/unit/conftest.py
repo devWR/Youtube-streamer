@@ -1,5 +1,6 @@
 import shutil
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +44,7 @@ class Route:
     location: str | None = None
     # Without a length the client only learns the size by downloading.
     send_length: bool = True
+    delay: float = 0  # before every byte
 
 
 @dataclass
@@ -70,7 +72,12 @@ def site() -> Iterator[Site]:
                 self.send_header("Content-Length", str(len(route.body)))
             self.end_headers()
             try:
-                self.wfile.write(route.body)
+                if not route.delay:
+                    self.wfile.write(route.body)
+                    return
+                for byte in route.body:
+                    time.sleep(route.delay)
+                    self.wfile.write(bytes([byte]))
             except OSError:
                 pass  # the client stopped early, which the size tests expect
 

@@ -115,6 +115,15 @@ def test_states_from_queued_to_ready(make, settings):
     assert ready.path.stat().st_size == 5
 
 
+def test_details_stay_until_the_job_is_gone(make):
+    manager = make(workers.finish_with_image)
+    job = finished(manager, manager.start(URL, "mp4"))
+    assert (job.state, job.duration, job.image) == ("ready", 635, workers.IMAGE)
+    assert "image" not in repr(job)
+    manager.cancel(job.id)
+    assert manager.get(job.id) is None
+
+
 def test_a_job_cannot_be_changed():
     with pytest.raises(dataclasses.FrozenInstanceError):
         Job("a").state = "ready"

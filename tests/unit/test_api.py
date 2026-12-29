@@ -84,6 +84,8 @@ def test_start_returns_the_queued_job(make):
         "file_name": None,
         "resolution": None,
         "size": None,
+        "duration": None,
+        "has_image": False,
         "error": None,
     }
 
@@ -310,6 +312,28 @@ def test_unexpected_error_is_generic(make, monkeypatch, caplog):
     assert_security_headers(response)
     assert "KeyError" in caplog.text
     assert "secret" not in response.text + caplog.text
+
+
+# --- image ---
+
+
+def test_image_and_length(make):
+    client = make(workers.finish_with_image)
+    job = ready_job(client)
+    assert (job["duration"], job["has_image"]) == (635, True)
+    response = client.get(f"/jobs/{job['id']}/image")
+    assert (response.status_code, response.content) == (200, workers.IMAGE)
+    assert response.headers["content-type"] == "image/jpeg"
+    assert_security_headers(response)
+    client.delete(f"/jobs/{job['id']}")
+    assert_error(client.get(f"/jobs/{job['id']}/image"), 404, "not_found")
+
+
+def test_job_without_an_image(make):
+    client = make(workers.finish)
+    job = ready_job(client)
+    assert (job["duration"], job["has_image"]) == (None, False)
+    assert_error(client.get(f"/jobs/{job['id']}/image"), 404, "not_found")
 
 
 # --- file ---
@@ -619,6 +643,7 @@ def assert_security_headers(response):
     assert "unsafe" not in policy
     assert "default-src 'none'" in policy
     assert "connect-src 'self'" in policy
+    assert "img-src 'self'" in policy
     assert "frame-ancestors 'none'" in policy
 
 

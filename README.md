@@ -30,6 +30,8 @@ Deployment to Azure is planned but not included yet.
   - When a video has nothing as small as your choice, you get its smallest version.
 - **MP3:** 192 kbps, with title and cover art when available.
 
+Shortly after the start the page shows the cover image, title and length of the video, so you can cancel when it is the wrong one. Not every site offers a cover image.
+
 A file stays available for one hour. Starting a new download deletes the previous file.
 
 ## Settings

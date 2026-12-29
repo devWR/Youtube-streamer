@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 
+from app.cover import fetch_cover
 from app.errors import DownloadError, ErrorCode
 from app.settings import Settings
 from app.urls import install_resolver_guard
@@ -26,6 +27,7 @@ log = logging.getLogger(__name__)
 _PROGRESS_INTERVAL_SECONDS = 0.5
 _MAX_NESTED_PLAYLISTS = 3
 _MAX_SHOWN_TITLE = 300
+_MAX_SHOWN_SECONDS = 1_000_000
 
 # The site chooses the extension, and some types (.svg, .html) can run code when they are opened.
 _MEDIA_TYPES = frozenset(
@@ -45,6 +47,14 @@ class Progress:
 
 
 @dataclass(frozen=True)
+class Details:
+    """What helps the user to recognize the video."""
+
+    duration: int | None
+    image: bytes | None = None  # a small JPEG
+
+
+@dataclass(frozen=True)
 class Done:
     path: Path
     resolution: str | None = None
@@ -56,7 +66,7 @@ class Failed:
 
 
 class EventSink(Protocol):
-    def put(self, event: Progress | Done | Failed) -> None: ...
+    def put(self, event: Progress | Details | Done | Failed) -> None: ...
 
 
 class ProgressTracker:
@@ -146,6 +156,11 @@ def _is_video(info: dict | None) -> bool:
     return bool(info) and info.get("_type", "video") == "video"
 
 
+def _duration(info: dict) -> int | None:
+    seconds = info.get("duration") or 0
+    return round(seconds) if 0 < seconds < _MAX_SHOWN_SECONDS else None
+
+
 def _resolution(info: dict) -> str | None:
     width, height = info.get("width"), info.get("height")
     return f"{int(width)}×{int(height)}" if width and height else None
@@ -164,6 +179,9 @@ def _download(
         info = _find_video(ydl, url)
         check_video(info, settings)
         tracker.start(info)
+        events.put(Details(_duration(info)))
+        if image := fetch_cover(ydl, info):
+            events.put(Details(_duration(info), image))
         # Not a second extract_info: that would look the video up again, and the formats that
         # were just checked might not be the ones that are downloaded.
         ydl.process_info(info)

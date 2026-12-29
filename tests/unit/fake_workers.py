@@ -11,9 +11,10 @@ import time
 from pathlib import Path
 
 from app.errors import ErrorCode
-from app.worker import Done, Failed, Progress, run_download
+from app.worker import Details, Done, Failed, Progress, run_download
 
 SECRET = "secret-title"
+IMAGE = b"\xff\xd8 image"
 
 
 def _started(settings, name="worker", pid=None):
@@ -46,6 +47,12 @@ def step_by_step(url, fmt, quality, job_dir, settings, events):
 def finish(url, fmt, quality, job_dir, settings, events):
     _started(settings)
     events.put(Progress("downloading", 50, SECRET))
+    _finish(job_dir, events)
+
+
+def finish_with_image(url, fmt, quality, job_dir, settings, events):
+    events.put(Details(635))
+    events.put(Details(635, IMAGE))
     _finish(job_dir, events)
 
 
