@@ -17,6 +17,16 @@ log = logging.getLogger(__name__)
 
 _PROGRESS_INTERVAL_SECONDS = 0.5
 _MAX_NESTED_PLAYLISTS = 3
+_MAX_SHOWN_TITLE = 300
+
+# The site chooses the extension, and some types (.svg, .html) can run code when they are opened.
+_MEDIA_TYPES = frozenset(
+    "mp4 m4v mov qt 3gp 3g2 webm mkv mk3d flv f4v avi divx wmv asf mpg mpeg mpe vob "
+    "ts m2ts m2t ogv ogm rm ismv isma "
+    "mp3 mpga mp2 m4a m4b m4r f4a f4b mka aac ac3 ogg oga ogx opus spx vorbis flac alac ape "
+    "wav aif aiff wma weba ra "
+    "unknown_video".split()  # what yt-dlp calls a direct link that does not tell its type
+)
 
 
 @dataclass(frozen=True)
@@ -60,7 +70,8 @@ class ProgressTracker:
         self._converting = False
 
     def start(self, info: dict) -> None:
-        self._title = info.get("title")
+        title = info.get("title")
+        self._title = title and title[:_MAX_SHOWN_TITLE]
         parts = info.get("requested_formats") or [info]
         sizes = [part.get("filesize") or part.get("filesize_approx") for part in parts]
         self._weights = sizes if all(sizes) else [1.0] * len(parts)
@@ -131,6 +142,9 @@ def _download(url: str, fmt: Format, job_dir: Path, settings: Settings, events: 
     with Downloader(build_options(fmt, job_dir, settings, tracker)) as ydl:
         info = _find_video(ydl, url)
         check_video(info, settings)
+        if info.get("title"):
+            # Sites can send half of an emoji, and yt-dlp cannot put that into a file name.
+            info["title"] = info["title"].encode("utf-8", "replace").decode()
         tracker.start(info)
         # Not a second extract_info: that would look the video up again, and the formats that
         # were just checked might not be the ones that are downloaded.
@@ -141,6 +155,8 @@ def _download(url: str, fmt: Format, job_dir: Path, settings: Settings, events: 
         raise DownloadError(ErrorCode.FAILED)
     if fmt == "mp3" and path.suffix != ".mp3":
         raise DownloadError(ErrorCode.FAILED)
+    if path.suffix[1:].lower() not in _MEDIA_TYPES:
+        raise DownloadError(ErrorCode.UNSUPPORTED_SITE)
     return path
 
 

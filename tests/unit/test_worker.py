@@ -14,6 +14,7 @@ from yt_dlp.postprocessor import get_postprocessor
 from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
 from yt_dlp.utils import PostProcessingError
 
+from app import worker
 from app.errors import DownloadError, ErrorCode
 from app.worker import (
     Done,
@@ -182,6 +183,56 @@ def test_real_extension_is_kept(site, settings):
     url = site.add("/clip.webm", b"x" * 5000, "video/webm")
     events, job_dir = run(url, "mp4", settings)
     assert events[-1] == Done(job_dir / "clip.webm")
+
+
+@pytest.mark.parametrize(
+    "ext", ["svg", "xml", "mhtml", "swf", "json", "jpg", "gif", "vtt", "m3u", "SVG", "mp4.svg"]
+)
+def test_file_that_is_not_media_is_refused(ext, site, settings):
+    """The site chooses the extension, and a browser may run a file such as .svg."""
+    url = site.add(f"/clip.{ext}", b"x" * 5000, "video/mp4")
+    events, job_dir = run(url, "mp4", settings)
+    assert events[-1] == Failed(ErrorCode.UNSUPPORTED_SITE)
+    assert files(job_dir) == []
+
+
+@pytest.mark.parametrize(
+    "ext",
+    # What the format rules can deliver: merged files, single streams and direct links.
+    ["mp4", "MP4", "m4v", "mkv", "webm", "mov", "flv", "f4v", "avi", "wmv", "3gp", "ts", "mpg"]
+    + ["mpeg", "ogv", "ismv", "isma", "m4a", "mp3", "mpga", "aac", "opus", "ogg", "wav", "flac"],
+)
+def test_media_files_are_kept(ext, site, settings):
+    events, job_dir = run(site.add(f"/clip.{ext}", b"x" * 5000), "mp4", settings)
+    assert events[-1] == Done(job_dir / f"clip.{ext}")
+
+
+def test_direct_link_without_a_known_type(site, settings):
+    url = site.add("/clip.bin", b"x" * 5000, "application/octet-stream")
+    events, job_dir = run(url, "mp4", settings)
+    assert events[-1] == Done(job_dir / "clip.unknown_video")
+
+
+def with_title(monkeypatch, title):
+    find = worker._find_video
+    monkeypatch.setattr(worker, "_find_video", lambda *args: {**find(*args), "title": title})
+
+
+def test_title_with_half_an_emoji(site, settings, monkeypatch):
+    with_title(monkeypatch, "clip \ud83d end")
+    events, job_dir = run(site.add("/clip.mp4", b"x" * 5000), "mp4", settings)
+    assert Progress("downloading", None, "clip ? end") in events
+    path = events[-1].path
+    assert path.parent == job_dir
+    assert path.name.startswith("clip ")
+    assert path.name.endswith(" end.mp4")
+
+
+def test_long_title_is_cut_for_display_only(site, settings, monkeypatch):
+    with_title(monkeypatch, "x" * 5000)
+    events, _ = run(site.add("/clip.mp4", b"x" * 5000), "mp4", settings)
+    assert {e.title for e in events[:-1]} == {None, "x" * 300}
+    assert events[-1].path.name == "x" * 180 + ".mp4"
 
 
 def test_long_emoji_title(site, settings):
