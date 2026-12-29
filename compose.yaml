@@ -1,0 +1,23 @@
+services:
+  app:
+    build: .
+    image: youtube-streamer
+    ports:
+      # Without a login the app must stay on this computer.
+      - "127.0.0.1:8000:8000"
+    environment:
+      ALLOW_ANONYMOUS: "true"
+    # The same limits as the planned host, which has no swap.
+    cpus: 1
+    mem_limit: 2g
+    memswap_limit: 2g
+    # Set, because some Docker installations wait only one second before they kill the app.
+    stop_grace_period: 10s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - data:/data
+
+volumes:
+  data:
