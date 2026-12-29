@@ -34,7 +34,7 @@ Run `uv sync`. It fetches Python 3.12 if needed.
 ### 3. Run the tests
 
 Run `uv run pytest` and `uv run ruff check .`.
-Tests marked `media` need ffmpeg. If ffmpeg is not installed, run `uv run pytest -m "not media"` and say so.
+Tests marked `media` need ffmpeg and are skipped without it. If some were skipped, say so. `docker build --target test .` runs them all.
 
 ### 4. Start the app
 

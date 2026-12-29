@@ -33,7 +33,7 @@ This file lists the rules for working on the code.
 
 ## Skills
 
-The `superpowers` plugin is enabled for this project. Use these skills:
+Use the `superpowers` skills and the skills of this repository:
 - `brainstorming` before adding a new part.
 - `writing-plans` for work with several steps.
 - `test-driven-development` for logic that can be tested: URL checks, size and time limits, file cleanup.
@@ -47,7 +47,9 @@ The `superpowers` plugin is enabled for this project. Use these skills:
 ## Commands
 
 - Install: `uv sync`
-- Unit tests: `uv run pytest` (tests marked `media` need ffmpeg: `uv run pytest -m "not media"` skips them)
+- Unit tests: `uv run pytest` (tests marked `media` are skipped when ffmpeg is not installed)
 - Lint: `uv run ruff check .` and `uv run ruff format --check .`
-- Run the app: `docker compose up --build`, then open http://localhost:8000 (the compose file arrives with the container task)
+- Run the app: `docker compose up --build`, then open http://localhost:8000
+- All tests, including `media`: `docker build --target test .`
+- Smoke test of a built image: `scripts/smoke_test.sh youtube-streamer`
 - Running without Docker needs ffmpeg installed on the machine.

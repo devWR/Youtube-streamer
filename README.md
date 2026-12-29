@@ -1,1 +1,80 @@
 # Youtube-streamer
+
+A small private web app. You paste a video link, pick MP4 or MP3, and download the file.
+FastAPI, yt-dlp, ffmpeg and Deno run together in one Docker container.
+
+This is a personal tool. Use it only for content you have the right to download.
+Many sites, including YouTube, may forbid downloading in their terms.
+
+## Quick start
+
+You need Docker.
+
+```
+docker compose up --build
+```
+
+Open http://localhost:8000. The first build takes a few minutes.
+Stop the app with `docker compose down`, which also deletes downloaded files.
+
+Compose runs the app without a login, so it is reachable only from your own computer.
+Deployment to Azure is planned but not included yet.
+
+## What you get
+
+- **MP4:** up to 1080p, H.264 with AAC sound when the site offers it. Otherwise the best available format, which can have another file type.
+- **MP3:** 192 kbps, with title and cover art when available.
+
+A file stays available for one hour. Starting a new download deletes the previous file.
+
+## Settings
+
+Set these as environment variables, for example under `environment` in `compose.yaml`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ALLOW_ANONYMOUS` | not set | `true` runs the app without a login. For local use only |
+| `ALLOWED_PRINCIPAL_ID` | not set | The only user ID that may use the app. It is compared with the `X-MS-CLIENT-PRINCIPAL-ID` header. Wins over `ALLOW_ANONYMOUS` |
+| `MAX_FILE_BYTES` | 1500000000 | Largest download |
+| `MAX_JOB_FOLDER_BYTES` | 3200000000 | Largest size of all working files of one download |
+| `JOB_TIMEOUT_SECONDS` | 3600 | A download is stopped after this time |
+| `FILE_LIFETIME_SECONDS` | 3600 | A finished file is deleted after this time |
+| `MAX_HEIGHT` | 1080 | Highest video resolution |
+| `MP3_BITRATE_KBPS` | 192 | MP3 quality |
+| `DATA_DIR` | `/data` | Folder for temporary files |
+
+The app refuses to start when neither of the first two is set.
+Use `ALLOWED_PRINCIPAL_ID` only behind a login proxy that sets the header itself. Anyone who can reach the app directly can fake it.
+
+## Known limits
+
+- One download at a time. No playlists, live streams, subtitles or copy-protected videos.
+- Sites can refuse a download at any time, and some refuse servers in data centers. The page then says so.
+- No cookies or accounts, so private and age-restricted videos do not work.
+- Sites change often. When downloads start to fail, update yt-dlp: `uv lock --upgrade-package yt-dlp`, then build again.
+- Jobs live in memory. A restart loses the running download and the finished file.
+- On a phone, keep the page open until the file is saved.
+
+## Tests
+
+With [uv](https://docs.astral.sh/uv/) installed:
+
+```
+uv sync
+uv run pytest
+uv run ruff check .
+uv run ruff format --check .
+```
+
+Tests that need ffmpeg are skipped when it is not installed. The image build runs all of them:
+
+```
+docker build --target test .
+```
+
+The smoke test checks a built image without contacting the internet:
+
+```
+docker compose build
+scripts/smoke_test.sh youtube-streamer
+```
