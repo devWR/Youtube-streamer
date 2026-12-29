@@ -34,7 +34,7 @@ def fmt(format_id, *, vcodec="none", acodec="none", height=None, ext="mp4", **ex
     }
 
 
-def pick(kind, formats, settings):
+def pick(kind, formats, settings, **extra):
     """Let the real yt-dlp selector choose, without any network use."""
     with Downloader(options(kind, settings)) as ydl:
         info = ydl.process_ie_result(
@@ -44,6 +44,7 @@ def pick(kind, formats, settings):
                 "extractor": "test",
                 "webpage_url": "https://media.example/x",
                 "formats": formats,
+                **extra,
             },
             download=False,
         )
@@ -89,6 +90,33 @@ def test_mp4_never_exceeds_the_height_limit(settings):
 )
 def test_mp3_format_choice(formats, expected, settings):
     assert pick("mp3", formats, settings) == expected
+
+
+STORYBOARD = fmt("sb0", ext="mhtml", protocol="mhtml")
+
+
+@pytest.mark.parametrize(
+    ("kind", "formats", "extra", "code"),
+    [
+        ("mp3", [H264_720, VP9_1080], {}, "no_audio"),
+        ("mp3", [H264_720, STORYBOARD], {}, "no_audio"),
+        ("mp3", [H264_720, {**AAC, "has_drm": True}], {}, "drm"),
+        # Without proof-of-origin tokens YouTube may hold back everything but the preview images.
+        ("mp3", [STORYBOARD], {"extractor_key": "Youtube"}, "blocked"),
+        ("mp4", [STORYBOARD], {"extractor_key": "Youtube"}, "blocked"),
+        ("mp4", [STORYBOARD, {**H264_720, "has_drm": True}], {"extractor_key": "Youtube"}, "drm"),
+    ],
+)
+def test_refused_before_selection(kind, formats, extra, code, settings):
+    with pytest.raises(DownloadError) as caught:
+        pick(kind, formats, settings, **extra)
+    assert caught.value.code == code
+
+
+def test_only_images_elsewhere_is_unavailable(settings):
+    with pytest.raises(ExtractorError) as caught:
+        pick("mp4", [STORYBOARD], settings, extractor_key="Other")
+    assert classify(caught.value) == ErrorCode.UNAVAILABLE
 
 
 def test_every_mp4_alternative_has_the_height_limit(settings):
@@ -303,6 +331,7 @@ def test_check_video_accepts(info, settings):
         ("Got HTTP Error 403 caused by Cloudflare anti-bot challenge; see  https://x", "blocked"),
         ("Your IP address is blocked from accessing this post", "blocked"),
         ("X. YouTube is requiring a captcha challenge before playback", "blocked"),
+        ("The page needs to be reloaded.", "blocked"),
         ("Private video. Sign in if you've been granted access to this video", "private_or_login"),
         ("Video unavailable. This video is private", "private_or_login"),
         ("Sign in to confirm your age. This video may be inappropriate", "private_or_login"),

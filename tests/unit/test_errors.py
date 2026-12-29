@@ -2,13 +2,14 @@ import pickle
 
 from app.errors import MESSAGES, DownloadError, ErrorCode
 
-SPEC_CODES = {
+CODES = {
     "blocked",
     "private_or_login",
     "unavailable",
     "live",
     "playlist",
     "drm",
+    "no_audio",
     "too_large",
     "unsupported_site",
     "address_not_allowed",
@@ -17,8 +18,8 @@ SPEC_CODES = {
 }
 
 
-def test_codes_match_the_spec():
-    assert {c.value for c in ErrorCode} == SPEC_CODES
+def test_codes_are_the_agreed_ones():
+    assert {c.value for c in ErrorCode} == CODES
 
 
 def test_every_code_has_a_plain_message():
@@ -31,6 +32,12 @@ def test_blocked_message_mentions_address_and_retry():
     text = MESSAGES[ErrorCode.BLOCKED].lower()
     assert "address" in text
     assert "later" in text
+
+
+def test_no_audio_message_names_the_reason():
+    text = MESSAGES[ErrorCode("no_audio")]
+    assert "no sound" in text
+    assert "MP3" in text
 
 
 def test_download_error_carries_code_and_message():

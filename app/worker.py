@@ -112,11 +112,18 @@ def _fraction(event: dict) -> float | None:
 def _find_video(ydl: Downloader, url: str) -> dict:
     info = ydl.extract_info(url, download=False)
     for _ in range(_MAX_NESTED_PLAYLISTS):
+        if _is_video(info):
+            break
         info = select_video(info or {"_type": "playlist"})
-        if info.get("_type", "video") == "video":
-            return info
-        info = ydl.process_ie_result(info, download=False)
-    raise DownloadError(ErrorCode.PLAYLIST)
+        if not _is_video(info):
+            info = ydl.process_ie_result(info, download=False)
+    if not _is_video(info):
+        raise DownloadError(ErrorCode.PLAYLIST)
+    return info
+
+
+def _is_video(info: dict | None) -> bool:
+    return bool(info) and info.get("_type", "video") == "video"
 
 
 def _download(url: str, fmt: Format, job_dir: Path, settings: Settings, events: EventSink) -> Path:
@@ -138,13 +145,21 @@ def _download(url: str, fmt: Format, job_dir: Path, settings: Settings, events: 
 
 
 def _remove_leftovers(job_dir: Path, keep: Path | None) -> None:
-    for path in job_dir.iterdir():
+    try:
+        paths = list(job_dir.iterdir())
+    except OSError as exc:
+        log.warning("cleanup failed: type=%s", type(exc).__name__)
+        return
+    for path in paths:
         if path == keep:
             continue
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path, ignore_errors=True)
-        else:
-            path.unlink(missing_ok=True)
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("cleanup failed: type=%s", type(exc).__name__)
 
 
 def run_download(
@@ -173,8 +188,5 @@ def run_download(
         log.error("download failed: code=%s type=%s", code, type(exc).__name__)
         result = Failed(code)
 
-    try:
-        _remove_leftovers(job_dir, path)
-    except OSError as exc:
-        log.warning("cleanup failed: type=%s", type(exc).__name__)
+    _remove_leftovers(job_dir, path)
     events.put(result)

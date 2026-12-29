@@ -15,7 +15,14 @@ from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
 from yt_dlp.utils import PostProcessingError
 
 from app.errors import DownloadError, ErrorCode
-from app.worker import Done, Failed, Progress, ProgressTracker, run_download
+from app.worker import (
+    Done,
+    Failed,
+    Progress,
+    ProgressTracker,
+    _remove_leftovers,
+    run_download,
+)
 from app.ytdlp import Downloader, build_options
 
 MEDIA = pytest.mark.media
@@ -254,6 +261,77 @@ def test_playlist_with_one_entry_is_downloaded(site, settings):
     assert isinstance(events[-1], Done)
 
 
+def nested_feeds(site, levels):
+    """Feeds that each hold one link to the next feed, with a video at the end."""
+    target = site.add("/clip.mp4", b"x" * 100)
+    for level in range(levels):
+        body = (
+            '<?xml version="1.0"?><rss><channel><title>f</title>'
+            f"<item><title>i</title><link>{target}</link></item></channel></rss>"
+        )
+        target = site.add(f"/feed{level}", body.encode(), "text/xml")
+    return target
+
+
+def test_three_nested_playlists_are_followed(site, settings):
+    events, _ = run(nested_feeds(site, 3), "mp4", settings)
+    assert isinstance(events[-1], Done)
+
+
+def test_four_nested_playlists_are_refused(site, settings):
+    events, _ = run(nested_feeds(site, 4), "mp4", settings)
+    assert events[-1] == Failed(ErrorCode.PLAYLIST)
+
+
+BAD_COVERS = [
+    "foo://media.example/a.jpg",
+    "rtmp://media.example/a.jpg",
+    "http://[bad/a.jpg",
+    "http://127.0.0.1:99999/a.jpg",
+    "http://bad host/a.jpg",
+]
+
+
+@pytest.mark.parametrize("cover", BAD_COVERS)
+def test_bad_cover_url_does_not_stop_the_download(cover, site, settings, tmp_path):
+    """The conversion is left out, so this also runs where ffmpeg is missing."""
+    url = page(site, site.add("/clip.mp4", b"x" * 100), cover)
+    options = build_options("mp3", tmp_path, settings, lambda event: None)
+    options["postprocessors"] = []
+    with Downloader(options) as ydl:
+        ydl.extract_info(url)
+    assert files(tmp_path) == ["My song (1).mp4"]
+
+
+def test_cleanup_continues_after_an_error(tmp_path, monkeypatch):
+    for name in ("a", "b", "c", "keep"):
+        (tmp_path / name).write_text("x")
+    tried, unlink = [], Path.unlink
+
+    def flaky(self, missing_ok=False):
+        tried.append(self.name)
+        if len(tried) == 1:
+            raise PermissionError
+        unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", flaky)
+    _remove_leftovers(tmp_path, tmp_path / "keep")
+    assert sorted(tried) == ["a", "b", "c"]
+    assert sorted(files(tmp_path)) == sorted([tried[0], "keep"])
+
+
+def test_cleanup_that_cannot_list_the_folder_keeps_the_result(site, settings, monkeypatch):
+    def refuse(self):
+        raise PermissionError
+
+    monkeypatch.setattr(Path, "iterdir", refuse)
+    events = queue.Queue()
+    run_download(
+        site.add("/v.mp4", b"x"), "mp4", settings.data_dir / "job", settings, events, no_guard
+    )
+    assert isinstance([events.get() for _ in range(events.qsize())][-1], Done)
+
+
 def test_live_stream_is_refused(site, settings):
     live = playlist(site.base + "/0.ts").replace(b"#EXT-X-ENDLIST", b"")
     url = site.add("/v.m3u8", live, "application/x-mpegurl")
@@ -306,17 +384,22 @@ from app.worker import run_download
 
 original = urls.is_allowed_address
 urls.is_allowed_address = lambda ip: ip == "127.0.0.1" or original(ip)
+urls.install_resolver_guard()
+# Added after the guard, so it only sees connections that the guard let through.
+hosts = set()
+sys.addaudithook(lambda e, a: e == "socket.connect" and hosts.add(a[1][0]))
 events = queue.Queue()
 settings = load_settings({"ALLOW_ANONYMOUS": "true"})
-run_download(sys.argv[1], "mp4", Path(sys.argv[2]), settings, events)
+run_download(sys.argv[1], sys.argv[3], Path(sys.argv[2]), settings, events)
 last = [events.get() for _ in range(events.qsize())][-1]
+assert hosts == {"127.0.0.1"}, hosts
 print(json.dumps([type(last).__name__, str(getattr(last, "code", ""))]))
 """
 
 
-def run_guarded(url, tmp_path):
+def run_guarded(url, tmp_path, fmt="mp4"):
     result = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(GUARDED), url, str(tmp_path / "job")],
+        [sys.executable, "-c", textwrap.dedent(GUARDED), url, str(tmp_path / "job"), fmt],
         capture_output=True,
         text=True,
         timeout=60,
@@ -432,13 +515,39 @@ def test_mp3_without_usable_cover(art, site, settings, clip):
 
 
 @MEDIA
+@pytest.mark.parametrize("cover", BAD_COVERS)
+def test_mp3_with_a_bad_cover_url(cover, site, settings, clip):
+    events, job_dir = run(page(site, site.add("/clip.mp4", clip), cover), "mp3", settings)
+    assert codecs(events[-1].path) == ["mp3"]
+    assert files(job_dir) == ["My song (1).mp3"]
+
+
+@MEDIA
+@pytest.mark.parametrize("redirect", [False, True])
+def test_mp3_with_a_cover_on_a_refused_address(redirect, site, clip, tmp_path):
+    cover = "http://10.0.0.1/a.jpg"
+    if redirect:
+        cover = site.add("/a.jpg", status=302, location=cover)
+    url = page(site, site.add("/clip.mp4", clip), cover)
+    assert run_guarded(url, tmp_path, "mp3") == ["Done", ""]
+    assert ("/a.jpg" in site.requests) is redirect
+    assert codecs(tmp_path / "job" / "My song (1).mp3") == ["mp3"]
+
+
+@MEDIA
 def test_silent_clip(site, settings, silent_clip):
     url = site.add("/clip.mp4", silent_clip)
     events, _ = run(url, "mp4", settings)
     assert codecs(events[-1].path) == ["h264"]
     events, job_dir = run(url, "mp3", settings)
-    assert events[-1] == Failed(ErrorCode.FAILED)
+    assert events[-1] == Failed(ErrorCode.NO_AUDIO)
     assert files(job_dir) == []
+
+
+@MEDIA
+def test_broken_file_is_not_called_silent(site, settings):
+    events, _ = run(site.add("/clip.mp4", b"x" * 5000), "mp3", settings)
+    assert events[-1] == Failed(ErrorCode.FAILED)
 
 
 def manifest(site, video_url, audio_url):

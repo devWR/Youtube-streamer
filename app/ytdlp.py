@@ -1,5 +1,6 @@
 """Everything that depends on how yt-dlp behaves: options, checks and error mapping."""
 
+import functools
 import itertools
 import re
 from collections.abc import Callable, Iterator
@@ -17,10 +18,11 @@ from yt_dlp.downloader.http import HttpFD
 from yt_dlp.downloader.ism import IsmFD
 from yt_dlp.downloader.soop import SoopVodFD
 from yt_dlp.globals import plugin_dirs, postprocessors
-from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+from yt_dlp.postprocessor.ffmpeg import FFmpegExtractAudioPP, FFmpegPostProcessor
 from yt_dlp.utils import (
     ExtractorError,
     GeoRestrictedError,
+    PostProcessingError,
     UnsupportedError,
     UserNotLive,
     YoutubeDLError,
@@ -64,6 +66,14 @@ class _SilentLogger:
 
 
 class Downloader(YoutubeDL):
+    def _write_thumbnails(self, *args, **kwargs):
+        try:
+            return super()._write_thumbnails(*args, **kwargs)
+        except Exception:
+            # yt-dlp only expects HTTP and connection errors here. A malformed or refused cover
+            # address raises others. An empty list means "no cover", None would end the job.
+            return []
+
     def run_pp(self, pp, infodict):
         try:
             return super().run_pp(pp, infodict)
@@ -71,7 +81,18 @@ class Downloader(YoutubeDL):
             # Broken cover art or tags must not cost the user a good audio file.
             if pp.pp_key() in _OPTIONAL_POSTPROCESSORS:
                 return infodict
+            if isinstance(pp, FFmpegExtractAudioPP) and _is_silent(pp, infodict["filepath"]):
+                raise DownloadError(ErrorCode.NO_AUDIO) from None
             raise
+
+
+def _is_silent(pp: FFmpegPostProcessor, path: str) -> bool:
+    try:
+        streams = pp.get_metadata_object(path).get("streams")
+    except (PostProcessingError, OSError, ValueError):
+        return False
+    # No streams at all means a broken file, not a silent one.
+    return bool(streams) and all(stream.get("codec_type") != "audio" for stream in streams)
 
 
 def _format_selector(fmt: Format, max_height: int) -> str:
@@ -113,7 +134,7 @@ def build_options(
         # Two entries are enough to know that a link is a real playlist.
         "playlist_items": "1:2",
         "extract_flat": "in_playlist",
-        "match_filter": _refuse_before_selection,
+        "match_filter": functools.partial(_refuse_before_selection, fmt),
         "external_downloader": _NATIVE,
         # yt-dlp hands some HLS streams to ffmpeg after the download has started, whatever the
         # option above says. This makes ffmpeg refuse the network in that case too.
@@ -163,7 +184,7 @@ def _refuse_live(info: dict) -> None:
         raise DownloadError(ErrorCode.LIVE)
 
 
-def _refuse_before_selection(info: dict, *, incomplete) -> None:
+def _refuse_before_selection(fmt: Format, info: dict, *, incomplete) -> None:
     """Refuse what would otherwise surface as a vague "format is not available"."""
     if (info.get("n_entries") or 0) > 1:
         raise DownloadError(ErrorCode.PLAYLIST)
@@ -171,9 +192,18 @@ def _refuse_before_selection(info: dict, *, incomplete) -> None:
         return
     _refuse_live(info)
     formats = info.get("formats") or [info]
-    only_images = all(f.get("vcodec") == f.get("acodec") == "none" for f in formats)
-    if info.get("_has_drm") and only_images:
+    # A codec that is not known counts as present.
+    has_audio = any(f.get("acodec") != "none" for f in formats)
+    has_media = has_audio or any(f.get("vcodec") != "none" for f in formats)
+    if has_audio or (has_media and fmt == "mp4"):
+        return
+    if info.get("_has_drm"):
         raise DownloadError(ErrorCode.DRM)
+    if has_media:
+        raise DownloadError(ErrorCode.NO_AUDIO)
+    # YouTube may hold back all formats but the preview images when it distrusts the client.
+    if info.get("extractor_key") == "Youtube":
+        raise DownloadError(ErrorCode.BLOCKED)
 
 
 def check_video(info: dict, settings: Settings) -> None:
@@ -211,6 +241,7 @@ _MESSAGES: list[tuple[str, ErrorCode]] = [
     (r"ffmpeg exited with code", ErrorCode.UNSUPPORTED_SITE),
     (r"drm protected", ErrorCode.DRM),
     (r"not a bot|anti-bot|captcha", ErrorCode.BLOCKED),
+    (r"page needs to be reloaded", ErrorCode.BLOCKED),
     (r"rate-limited|rate limit|try again later", ErrorCode.BLOCKED),
     (r"ip address is (blocked|unable)|request has been blocked", ErrorCode.BLOCKED),
     (r"available (in your country|from your location)", ErrorCode.BLOCKED),
