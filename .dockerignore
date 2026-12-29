@@ -5,5 +5,13 @@
 !app
 !tests
 **/__pycache__
+**/.venv
+**/.pytest_cache
+**/.ruff_cache
 **/.env*
+**/*.pem
+**/*.key
+**/*.pfx
+**/*.p12
+**/secrets
 **/.DS_Store

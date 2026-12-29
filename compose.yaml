@@ -11,6 +11,8 @@ services:
     cpus: 1
     mem_limit: 2g
     memswap_limit: 2g
+    # Counts threads too. ffmpeg and Deno start several for every processor of the machine.
+    pids_limit: 512
     # Set, because some Docker installations wait only one second before they kill the app.
     stop_grace_period: 10s
     read_only: true
