@@ -1,10 +1,27 @@
+# Secrets. Never commit keys, tokens or connection strings.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+secrets/
+
+# Python
 .venv/
 __pycache__/
 *.pyc
 .pytest_cache/
 .ruff_cache/
-.env
-.env.*
-!.env.example
-*.local.bicepparam
+
+# Personal Claude Code files
+CLAUDE.local.md
+.claude/settings.local.json
+
+# Local design specs and plans, never committed
+docs/superpowers/
+.superpowers/
+
+# Editors and OS
 .DS_Store
