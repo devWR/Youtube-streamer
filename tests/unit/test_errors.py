@@ -40,6 +40,19 @@ def test_no_audio_message_names_the_reason():
     assert "MP3" in text
 
 
+def test_unavailable_message_also_covers_quality():
+    """The code is also used when a video exists but no format fits."""
+    text = MESSAGES[ErrorCode.UNAVAILABLE]
+    assert "quality" in text
+    assert "may have been removed" in text
+
+
+def test_unsupported_message_covers_links_without_a_video():
+    text = MESSAGES[ErrorCode.UNSUPPORTED_SITE]
+    assert text.startswith("No supported video was found")
+    assert "http or https" in text
+
+
 def test_download_error_carries_code_and_message():
     err = DownloadError(ErrorCode.TIMEOUT)
     assert err.code is ErrorCode.TIMEOUT

@@ -639,6 +639,12 @@ def test_page_loads_nothing_and_never_writes_html(make):
     assert "https://" not in text.replace('placeholder="https://', "")
 
 
+def test_page_explains_every_reason_for_a_lost_download(make):
+    text = make().get("/").text
+    for reason in ("expired", "restarted", "another tab or device", "deleted"):
+        assert reason in text
+
+
 def test_link_box_can_never_end_up_in_an_address(make):
     """Without a name the browser leaves it out, should the form ever be sent without script."""
     inputs = [attrs for tag, attrs in Page(make().get("/").text).tags if tag == "input"]

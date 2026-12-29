@@ -19,13 +19,17 @@ class ErrorCode(StrEnum):
 MESSAGES: dict[ErrorCode, str] = {
     ErrorCode.BLOCKED: ("The site refuses this server's address. Trying again later may help."),
     ErrorCode.PRIVATE_OR_LOGIN: "This video is private or needs a login.",
-    ErrorCode.UNAVAILABLE: "This video is not available. It may have been removed.",
+    ErrorCode.UNAVAILABLE: (
+        "This video is not available, or not in a supported quality. It may have been removed."
+    ),
     ErrorCode.LIVE: "Live and upcoming streams are not supported.",
     ErrorCode.PLAYLIST: "This link is a playlist. Paste the link of a single video.",
     ErrorCode.DRM: "This video is copy-protected and cannot be downloaded.",
     ErrorCode.NO_AUDIO: "No sound was found in this video, so it cannot be saved as MP3.",
     ErrorCode.TOO_LARGE: "This video is too large to download.",
-    ErrorCode.UNSUPPORTED_SITE: "This link is not supported. Use a plain http or https video link.",
+    ErrorCode.UNSUPPORTED_SITE: (
+        "No supported video was found at this link. Paste the http or https link of a video page."
+    ),
     ErrorCode.ADDRESS_NOT_ALLOWED: "This link points to a private or internal address.",
     ErrorCode.TIMEOUT: "The download took too long and was stopped.",
     ErrorCode.FAILED: "The download failed. Please try again.",
