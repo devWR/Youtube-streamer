@@ -50,14 +50,16 @@ main {
 h1 { margin: 0 0 1.5rem; font-size: 1.5rem; line-height: 1.25; }
 p { margin: 0; overflow-wrap: anywhere; }
 label { display: block; margin-bottom: 0.375rem; font-weight: 600; }
-input, button, .download {
+input, select, button, .download {
   width: 100%;
   min-height: 3rem;
   border: 1px solid var(--field);
   border-radius: 0.5rem;
   font: inherit;
 }
-input { padding: 0 0.875rem; background: var(--card); color: var(--text); }
+input, select { padding: 0 0.875rem; background: var(--card); color: var(--text); }
+.quality { margin-top: 1rem; }
+.hint { margin-top: 0.375rem; color: var(--soft); font-size: 0.9375rem; }
 input::placeholder { color: var(--soft); opacity: 1; }
 button, .download {
   display: inline-flex;
@@ -87,6 +89,7 @@ button:disabled { border-color: var(--line); background: var(--track); color: va
   background: var(--card);
 }
 .name { margin-bottom: 0.25rem; font-weight: 600; }
+#details { margin: 0 0 0.25rem; }
 .state { display: flex; justify-content: space-between; gap: 1rem; }
 #percent { font-variant-numeric: tabular-nums; }
 progress {
@@ -125,6 +128,17 @@ progress:indeterminate::-moz-progress-bar { background: transparent; }
     <label for="url">Video link</label>
     <input id="url" type="text" inputmode="url" placeholder="https://" required
       autocomplete="off" autocapitalize="none" spellcheck="false">
+    <label class="quality" for="quality">Video quality</label>
+    <select id="quality" aria-describedby="quality-hint">
+      <option value="best" selected>Best available</option>
+      <option value="2160">Up to 2160p (4K)</option>
+      <option value="1440">Up to 1440p</option>
+      <option value="1080">Up to 1080p</option>
+      <option value="720">Up to 720p</option>
+      <option value="480">Up to 480p</option>
+      <option value="360">Up to 360p</option>
+    </select>
+    <p class="hint" id="quality-hint">Files above 1080p may need a player such as VLC. Not used for MP3.</p>
     <div class="pair">
       <button class="main" type="submit" value="mp4">Video</button>
       <button class="main" type="submit" value="mp3">MP3</button>
@@ -140,6 +154,7 @@ progress:indeterminate::-moz-progress-bar { background: transparent; }
 
     <div class="job" id="job" hidden>
       <p class="name" id="name"></p>
+      <p class="hint" id="details"></p>
       <p class="state"><span id="state"></span><span id="percent"></span></p>
       <progress id="progress" max="100" aria-label="Download progress"></progress>
       <div class="actions" id="actions">
@@ -173,6 +188,10 @@ const STATES = {
 
 const NONE = { text: "" };
 const LOST = { text: "The connection to the server was lost. Still trying.", error: true };
+const GONE = {
+  text: "This download is no longer on the server. It expired, the server restarted, or another tab or device deleted it or started a new one. Please start it again.",
+  error: true,
+};
 const LOGIN = {
   text: "Your login may have expired. Reload the page to sign in again.",
   error: true,
@@ -195,6 +214,11 @@ class LoginError extends Error {}
 class ServerError extends Error {}
 
 const isRunning = () => job !== null && job.state !== "ready" && job.state !== "failed";
+
+function readableSize(bytes) {
+  const [size, unit] = bytes < 999.5e6 ? [bytes / 1e6, "MB"] : [bytes / 1e9, "GB"];
+  return `${size < 10 ? Math.max(size, 0.1).toFixed(1) : Math.round(size)} ${unit}`;
+}
 
 function render() {
   const focused = document.activeElement;
@@ -219,6 +243,9 @@ function render() {
 
     $("name").textContent = job.file_name || job.title || "";
     $("name").hidden = !$("name").textContent;
+    $("details").textContent = [job.resolution, job.size && readableSize(job.size)]
+      .filter(Boolean).join(", ");
+    $("details").hidden = !$("details").textContent;
     $("state").textContent = state;
     $("state").classList.toggle("error", failed);
     $("percent").textContent = percentKnown ? `${Math.floor(job.percent)}%` : "";
@@ -362,10 +389,7 @@ async function poll() {
   } else if (answer && answer.status === 404) {
     failures = 0;
     trouble = NONE;
-    message = {
-      text: "This download is no longer on the server. It expired, the server restarted, or another tab or device deleted it or started a new one. Please start it again.",
-      error: true,
-    };
+    message = GONE;
     follow(null);
   } else {
     // Never gives up: these requests also keep the server from being stopped during a job.
@@ -404,7 +428,7 @@ async function start(format) {
     const { status, body } = await request("/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: urlBox.value, format }),
+      body: JSON.stringify({ url: urlBox.value, format, quality: $("quality").value }),
     }, ACTION_TIMEOUT);
     if (status === 202) {
       next = body;
@@ -441,6 +465,32 @@ async function remove() {
   follow(next);
 }
 
+// Asks first, because opening the link of a missing file would replace this page with an error.
+async function download(event) {
+  event.preventDefault();
+  const id = job.id;
+  let answer = null;
+  let problem = null;
+  try {
+    answer = await request(`/jobs/${id}`, {}, POLL_TIMEOUT);
+  } catch (error) {
+    problem = error;
+  }
+  if (!job || job.id !== id) {
+    return;
+  }
+  if (problem) {
+    explain(problem);
+    render();
+  } else if (answer.status === 404) {
+    message = GONE;
+    follow(null);
+  } else {
+    clearMessage();
+    location.assign(`/jobs/${id}/file`);
+  }
+}
+
 function clearMessage() {
   if (!busy) {
     message = NONE;
@@ -453,7 +503,7 @@ form.addEventListener("submit", (event) => {
   start(event.submitter ? event.submitter.value : "mp4");
 });
 urlBox.addEventListener("input", clearMessage);
-$("download").addEventListener("click", clearMessage);
+$("download").addEventListener("click", download);
 $("remove").addEventListener("click", remove);
 $("reload").addEventListener("click", () => location.reload());
 window.addEventListener("online", pollAtOnce);

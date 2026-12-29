@@ -24,7 +24,10 @@ Deployment to Azure is planned but not included yet.
 
 ## What you get
 
-- **MP4:** up to 1080p, counted on the shorter side, so a portrait video can be 1080x1920. H.264 with AAC sound when the site offers it. Otherwise the best available format, which can have another file type.
+- **Video:** the best available quality up to 2160p (4K), or less if you choose so. It is counted on the shorter side, so a portrait video can be 1080x1920.
+  - Up to 1080p you usually get H.264 with AAC sound in an MP4 file, which plays almost everywhere. Above that sites usually offer only AV1 or VP9, sometimes in a WebM file. Some players cannot open these, but VLC can.
+  - When the size of a video is known to be over the limit, a lower resolution that fits is taken. The page shows the resolution you got.
+  - When a video has nothing as small as your choice, you get its smallest version.
 - **MP3:** 192 kbps, with title and cover art when available.
 
 A file stays available for one hour. Starting a new download deletes the previous file.
@@ -41,7 +44,7 @@ Set these as environment variables, for example under `environment` in `compose.
 | `MAX_JOB_FOLDER_BYTES` | 3200000000 | Largest size of all working files of one download |
 | `JOB_TIMEOUT_SECONDS` | 3600 | A download is stopped after this time |
 | `FILE_LIFETIME_SECONDS` | 3600 | A finished file is deleted after this time |
-| `MAX_HEIGHT` | 1080 | Highest video resolution, counted on the shorter side |
+| `MAX_HEIGHT` | 2160 | Highest video resolution, counted on the shorter side. The choice on the page cannot exceed it |
 | `MP3_BITRATE_KBPS` | 192 | MP3 quality |
 | `DATA_DIR` | `/data` | Folder for temporary files. It must be a mount that the app can write to |
 

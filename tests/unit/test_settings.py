@@ -11,7 +11,7 @@ def test_defaults_match_the_constraints():
     assert s.job_folder_cap_bytes == 3_200_000_000
     assert s.job_timeout_seconds == 60 * 60
     assert s.file_lifetime_seconds == 60 * 60
-    assert s.max_height == 1080
+    assert s.max_height == 2160
     assert s.mp3_bitrate_kbps == 192
     assert s.allowed_principal_id == "owner-id-123"
     assert s.data_dir

@@ -24,7 +24,7 @@ from app.middleware import GuardMiddleware, error_response
 from app.settings import ConfigError, Settings, load_settings
 from app.storage import LocalFileStore
 from app.urls import normalize_url
-from app.ytdlp import Format
+from app.ytdlp import Format, Quality
 
 _PAGE = Path(__file__).parent / "static" / "index.html"
 _MAX_URL_LENGTH = 4096
@@ -34,6 +34,7 @@ _BAD_INPUT = f"This request is not valid. A link can have up to {_MAX_URL_LENGTH
 class NewJob(BaseModel):
     url: Annotated[str, Field(max_length=_MAX_URL_LENGTH)]
     format: Format
+    quality: Quality = "best"
 
 
 class JobFile(FileResponse):
@@ -108,7 +109,7 @@ def create_app(settings: Settings, manager: JobManager) -> FastAPI:
         content_type = request.headers.get("content-type", "").split(";")[0]
         if content_type.strip().lower() != "application/json":
             raise RequestValidationError([])
-        return _job_json(manager.start(normalize_url(new.url), new.format))
+        return _job_json(manager.start(normalize_url(new.url), new.format, new.quality))
 
     @app.get("/jobs/{job_id}")
     def show_job(job_id: str) -> dict:
@@ -145,6 +146,8 @@ def _job_json(job: Job) -> dict:
         "percent": job.percent,
         "title": job.title and _valid_text(job.title),
         "file_name": job.path and _valid_text(job.path.name),
+        "resolution": job.resolution,
+        "size": job.size,
         "error": job.error and {"code": job.error, "message": MESSAGES[job.error]},
     }
 

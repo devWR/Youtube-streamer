@@ -14,7 +14,7 @@ from app.process import WorkerProcess
 from app.settings import Settings
 from app.storage import FileStore
 from app.worker import Done, Failed, Progress, run_download
-from app.ytdlp import Format
+from app.ytdlp import Format, Quality
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +27,8 @@ class Job:
     title: str | None = None
     path: Path | None = None
     error: ErrorCode | None = None
+    resolution: str | None = None
+    size: int | None = None
 
     @property
     def finished(self) -> bool:
@@ -63,7 +65,7 @@ class JobManager:
         self._closed = False
         store.clear()
 
-    def start(self, url: str, fmt: Format) -> Job:
+    def start(self, url: str, fmt: Format, quality: Quality = "best") -> Job:
         with self._lock:
             if self._closed:
                 raise RuntimeError("the job manager is shut down")
@@ -75,7 +77,7 @@ class JobManager:
             job = Job(secrets.token_hex(16))
             thread = _JobThread(
                 job,
-                (self._target, url, fmt),
+                (self._target, url, fmt, quality),
                 self._settings,
                 self._store,
                 self._clock,
@@ -129,7 +131,7 @@ class _JobThread(threading.Thread):
     def __init__(
         self,
         job: Job,
-        work: tuple[Callable[..., None], str, Format],
+        work: tuple[Callable[..., None], str, Format, Quality],
         settings: Settings,
         store: FileStore,
         clock: Callable[[], float],
@@ -170,7 +172,13 @@ class _JobThread(threading.Thread):
                 self._finish(state="failed", error=result)
             else:
                 log.info("job ready: exit=%s", exit_code)
-                self._finish(state="ready", percent=100, path=result)
+                self._finish(
+                    state="ready",
+                    percent=100,
+                    path=result.path,
+                    resolution=result.resolution,
+                    size=result.path.stat().st_size,
+                )
             while not self.expired() and not self._end.wait(self._poll_interval):
                 pass
 
@@ -181,20 +189,23 @@ class _JobThread(threading.Thread):
         self._expires_at = self._clock() + self._settings.file_lifetime_seconds
         self.job = replace(self.job, **changes)
 
-    def _download(self) -> tuple[Path | ErrorCode, int | None]:
-        target, url, fmt = self._work
+    def _download(self) -> tuple[Done | ErrorCode, int | None]:
+        target, *request = self._work
         job_dir = self._store.new_job_dir(self.job.id)
-        worker = WorkerProcess(target, url, fmt, job_dir, self._settings)
+        worker = WorkerProcess(target, *request, job_dir, self._settings)
         try:
             result = self._watch(worker)
         finally:
             exit_code = worker.stop()
-        if isinstance(result, Path):
+        if isinstance(result, Done):
             # Checked again now that nothing can change the folder: a limit wins over Done.
-            result = self._exceeded_limit() or _file_inside(result, job_dir) or ErrorCode.FAILED
+            path = _file_inside(result.path, job_dir)
+            result = self._exceeded_limit() or (
+                replace(result, path=path) if path else ErrorCode.FAILED
+            )
         return result, exit_code
 
-    def _watch(self, worker: WorkerProcess) -> Path | ErrorCode:
+    def _watch(self, worker: WorkerProcess) -> Done | ErrorCode:
         next_check = time.monotonic()
         while not self._end.is_set():
             # By time and not by event, because a worker can be silent or never pause.
@@ -210,7 +221,7 @@ class _JobThread(threading.Thread):
                 self._show(event)
             elif isinstance(event, Done | Failed):
                 worker.wait_for_exit()
-                return event.path if isinstance(event, Done) else event.code
+                return event if isinstance(event, Done) else event.code
         return ErrorCode.FAILED
 
     def _show(self, event: Progress) -> None:

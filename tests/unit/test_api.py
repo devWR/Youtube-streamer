@@ -82,6 +82,8 @@ def test_start_returns_the_queued_job(make):
         "percent": None,
         "title": None,
         "file_name": None,
+        "resolution": None,
+        "size": None,
         "error": None,
     }
 
@@ -91,7 +93,17 @@ def test_url_and_format_reach_the_manager(make, monkeypatch):
     calls, start = [], client.manager.start
     monkeypatch.setattr(client.manager, "start", lambda *a: calls.append(a) or start(*a))
     client.post("/jobs", json={"url": " example.com/v ", "format": "mp3"})
-    assert calls == [("https://example.com/v", "mp3")]
+    assert calls == [("https://example.com/v", "mp3", "best")]
+
+
+@pytest.mark.parametrize("quality", ["best", "2160", "1440", "1080", "720", "480", "360"])
+def test_quality_reaches_the_manager(quality, make, monkeypatch):
+    client = make()
+    calls, start = [], client.manager.start
+    monkeypatch.setattr(client.manager, "start", lambda *a: calls.append(a) or start(*a))
+    assert client.post("/jobs", json=BODY | {"quality": quality}).status_code == 202
+    assert calls == [(URL, "mp4", quality)]
+    assert f'<option value="{quality}"' in client.get("/").text
 
 
 def test_running_job(make, settings):
@@ -109,6 +121,7 @@ def test_ready_job_shows_the_file_name_and_no_server_path(make, settings):
     job = ready_job(client)
     assert (job["state"], job["percent"], job["error"]) == ("ready", 100, None)
     assert job["file_name"] == "secret-title.mp4"
+    assert (job["resolution"], job["size"]) == ("1920×1080", 5)
     assert str(settings.data_dir) not in client.get(f"/jobs/{job['id']}").text
 
 
@@ -212,6 +225,9 @@ def test_refused_url_never_reaches_the_manager(url, code, strict):
     [
         {"url": URL, "format": "secret"},
         {"url": URL, "format": "MP4"},
+        {**BODY, "quality": "secret"},
+        {**BODY, "quality": "4320"},
+        {**BODY, "quality": None},
         {"url": URL},
         {"format": "mp4"},
         {"url": ["secret"], "format": "mp4"},
@@ -552,7 +568,7 @@ def test_body_up_to_the_limit_arrives_whole(announced, make, monkeypatch):
     response = client.post("/jobs", content=content, headers=headers)
     assert response.status_code == 202
     assert ("content-length" in response.request.headers) is announced
-    assert calls == [(url, "mp3")]
+    assert calls == [(url, "mp3", "best")]
 
 
 def test_login_is_checked_before_the_body(make):

@@ -102,7 +102,7 @@ class Quiet:
         return lambda *args, **kwargs: None
 
 
-options = build_options("mp4", Path("/data"), load_settings(os.environ), print)
+options = build_options("mp4", "best", Path("/data"), load_settings(os.environ), print)
 with Downloader(options) as ydl:
     solver = Solver(ydl.get_info_extractor("Youtube"), Quiet(), {})
     request = JsChallengeRequest(JsChallengeType.N, NChallengeInput("player", ["abc"]))

@@ -46,7 +46,7 @@ def load_settings(env: Mapping[str, str]) -> Settings:
         job_folder_cap_bytes=_positive_int(env, "MAX_JOB_FOLDER_BYTES", 3_200_000_000),
         job_timeout_seconds=_positive_int(env, "JOB_TIMEOUT_SECONDS", 60 * 60),
         file_lifetime_seconds=_positive_int(env, "FILE_LIFETIME_SECONDS", 60 * 60),
-        max_height=_positive_int(env, "MAX_HEIGHT", 1080),
+        max_height=_positive_int(env, "MAX_HEIGHT", 2160),
         mp3_bitrate_kbps=_positive_int(env, "MP3_BITRATE_KBPS", 192),
         data_dir=Path(env.get("DATA_DIR", "").strip() or "/data"),
     )

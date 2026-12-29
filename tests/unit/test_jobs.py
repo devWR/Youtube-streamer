@@ -109,7 +109,9 @@ def test_states_from_queued_to_ready(make, settings):
     (settings.data_dir / "finish").touch()
     wait_for(lambda: manager.get(job.id).state != "converting")
     ready = manager.get(job.id)
-    assert ready == Job(job.id, "ready", 100, "secret-title", ready.path)
+    assert ready == Job(
+        job.id, "ready", 100, "secret-title", ready.path, resolution="1920×1080", size=5
+    )
     assert ready.path.stat().st_size == 5
 
 

@@ -11,7 +11,15 @@ from typing import Literal, Protocol
 from app.errors import DownloadError, ErrorCode
 from app.settings import Settings
 from app.urls import install_resolver_guard
-from app.ytdlp import Downloader, Format, build_options, check_video, classify, select_video
+from app.ytdlp import (
+    Downloader,
+    Format,
+    Quality,
+    build_options,
+    check_video,
+    classify,
+    select_video,
+)
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +47,7 @@ class Progress:
 @dataclass(frozen=True)
 class Done:
     path: Path
+    resolution: str | None = None
 
 
 @dataclass(frozen=True)
@@ -137,14 +146,23 @@ def _is_video(info: dict | None) -> bool:
     return bool(info) and info.get("_type", "video") == "video"
 
 
-def _download(url: str, fmt: Format, job_dir: Path, settings: Settings, events: EventSink) -> Path:
+def _resolution(info: dict) -> str | None:
+    width, height = info.get("width"), info.get("height")
+    return f"{int(width)}×{int(height)}" if width and height else None
+
+
+def _download(
+    url: str,
+    fmt: Format,
+    quality: Quality,
+    job_dir: Path,
+    settings: Settings,
+    events: EventSink,
+) -> Done:
     tracker = ProgressTracker(events, settings.file_cap_bytes)
-    with Downloader(build_options(fmt, job_dir, settings, tracker)) as ydl:
+    with Downloader(build_options(fmt, quality, job_dir, settings, tracker)) as ydl:
         info = _find_video(ydl, url)
         check_video(info, settings)
-        if info.get("title"):
-            # Sites can send half of an emoji, and yt-dlp cannot put that into a file name.
-            info["title"] = info["title"].encode("utf-8", "replace").decode()
         tracker.start(info)
         # Not a second extract_info: that would look the video up again, and the formats that
         # were just checked might not be the ones that are downloaded.
@@ -157,7 +175,7 @@ def _download(url: str, fmt: Format, job_dir: Path, settings: Settings, events: 
         raise DownloadError(ErrorCode.FAILED)
     if path.suffix[1:].lower() not in _MEDIA_TYPES:
         raise DownloadError(ErrorCode.UNSUPPORTED_SITE)
-    return path
+    return Done(path, _resolution(info) if fmt == "mp4" else None)
 
 
 def _remove_leftovers(job_dir: Path, keep: Path | None) -> None:
@@ -181,6 +199,7 @@ def _remove_leftovers(job_dir: Path, keep: Path | None) -> None:
 def run_download(
     url: str,
     fmt: Format,
+    quality: Quality,
     job_dir: Path,
     settings: Settings,
     events: EventSink,
@@ -196,8 +215,8 @@ def run_download(
         guard()
         events.put(Progress("downloading", None, None))
         job_dir.mkdir(parents=True, exist_ok=True)
-        path = _download(url, fmt, job_dir, settings, events)
-        result = Done(path)
+        result = _download(url, fmt, quality, job_dir, settings, events)
+        path = result.path
     except Exception as exc:
         code = classify(exc)
         # No message and no traceback: both can contain the URL or the title.

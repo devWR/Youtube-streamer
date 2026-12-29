@@ -18,8 +18,8 @@ from app.errors import DownloadError, ErrorCode
 from app.ytdlp import Downloader, build_options, check_video, classify, select_video
 
 
-def options(fmt, settings, tmp_path=Path("/jobs/one")):
-    return build_options(fmt, tmp_path, settings, lambda event: None)
+def options(fmt, settings, tmp_path=Path("/jobs/one"), quality="1080"):
+    return build_options(fmt, quality, tmp_path, settings, lambda event: None)
 
 
 def fmt(format_id, *, vcodec="none", acodec="none", height=None, ext="mp4", **extra):
@@ -35,9 +35,9 @@ def fmt(format_id, *, vcodec="none", acodec="none", height=None, ext="mp4", **ex
     }
 
 
-def pick(kind, formats, settings, **extra):
+def pick(kind, formats, settings, quality="1080", **extra):
     """Let the real yt-dlp selector choose, without any network use."""
-    with Downloader(options(kind, settings)) as ydl:
+    with Downloader(options(kind, settings, quality=quality)) as ydl:
         info = ydl.process_ie_result(
             {
                 "id": "x",
@@ -116,11 +116,109 @@ def test_the_limit_applies_to_the_shorter_side(formats, expected, settings):
     assert pick("mp4", formats, settings) == expected
 
 
+@pytest.mark.parametrize("quality", ["best", "2160", "1080", "360"])
 @pytest.mark.parametrize("size", [(1440, 2560), (2560, 1440), (1440, 1440)])
-def test_mp4_never_exceeds_the_limit_in_any_shape(size, settings):
+def test_mp4_never_exceeds_the_setting_in_any_shape(size, quality, settings):
+    small = dataclasses.replace(settings, max_height=1080)
     formats = [h264(*size), vp9(*size), both(*size), AAC]
     with pytest.raises(ExtractorError, match="Requested format is not available"):
-        pick("mp4", formats, settings)
+        pick("mp4", formats, small, quality)
+
+
+def av1(width, height, **extra):
+    name = f"av1-{width}x{height}"
+    return fmt(name, vcodec="av01.0.12M.08", width=width, height=height, **extra)
+
+
+HDR = {**av1(3840, 2160), "format_id": "hdr", "dynamic_range": "HDR10"}
+FULL = [*LANDSCAPE[:3], vp9(1920, 1080), av1(1920, 1080), vp9(2560, 1440), av1(2560, 1440)]
+FULL += [vp9(3840, 2160), av1(3840, 2160), HDR, AAC, OPUS]
+
+
+@pytest.mark.parametrize(
+    ("quality", "expected"),
+    [
+        ("best", "av1-3840x2160+aac"),
+        ("2160", "av1-3840x2160+aac"),
+        ("1440", "av1-2560x1440+aac"),
+        ("1080", "h264-1920x1080+aac"),
+        ("720", "h264-1280x720+aac"),
+        ("480", "h264-640x360+aac"),
+        ("360", "h264-640x360+aac"),
+    ],
+)
+def test_quality_choice(quality, expected, settings):
+    assert pick("mp4", FULL, settings, quality) == expected
+
+
+@pytest.mark.parametrize(
+    ("formats", "expected"),
+    [
+        ([*LANDSCAPE[:3], vp9(1920, 1080), av1(1920, 1080), AAC, OPUS], "h264-1920x1080+aac"),
+        # The highest resolution wins, also over H.264.
+        ([h264(1280, 720), vp9(1920, 1080), AAC, OPUS], "vp9-1920x1080+opus-160"),
+        ([*PORTRAIT, av1(1080, 1920), AAC], "h264-1080x1920+aac"),
+        ([*PORTRAIT, vp9(1440, 2560), AAC, OPUS], "vp9-1440x2560+opus-160"),
+        ([*PORTRAIT, av1(2160, 3840), AAC, OPUS], "av1-2160x3840+aac"),
+        # Cinema shapes are lower than their name says.
+        ([h264(1920, 804), av1(2560, 1072), AAC], "av1-2560x1072+aac"),
+        ([h264(1920, 804), av1(2560, 1072), av1(3840, 1608), AAC], "av1-3840x1608+aac"),
+        ([av1(7680, 4320), av1(3840, 2160), AAC], "av1-3840x2160+aac"),
+        ([HDR, AAC], "hdr+aac"),
+        # A smaller video with sound is better than a larger one that has none.
+        ([both(1280, 720), vp9(1920, 1080)], "both-1280x720"),
+        ([fmt("unknown", vcodec=None, acodec=None)], "unknown"),
+        ([H264_720], "h264-720"),
+    ],
+)
+def test_best_choice(formats, expected, settings):
+    assert pick("mp4", formats, settings, "best") == expected
+
+
+@pytest.mark.parametrize("key", ["filesize", "filesize_approx"])
+@pytest.mark.parametrize("quality", ["best", "2160"])
+def test_a_smaller_resolution_is_taken_when_the_larger_does_not_fit(key, quality, settings):
+    formats = [h264(1280, 720), {**h264(1920, 1080), key: 900_000_000}, AAC]
+    formats += [{**av1(2560, 1440), key: 1_600_000_000}, {**av1(3840, 2160), key: 9_000_000_000}]
+    assert pick("mp4", formats, settings, quality) == "h264-1920x1080+aac"
+
+
+def test_a_video_that_never_fits_is_called_too_large(settings):
+    large = {"filesize": 2_000_000_000}
+    formats = [{**h264(1280, 720), **large}, {**av1(3840, 2160), **large}, AAC]
+    with Downloader(options("mp4", settings, quality="best")) as ydl:
+        info = {"id": "x", "title": "t", "extractor": "test", "formats": formats}
+        info = ydl.process_ie_result(info, download=False)
+    with pytest.raises(DownloadError) as caught:
+        check_video(info, settings)
+    assert caught.value.code == ErrorCode.TOO_LARGE
+
+
+@pytest.mark.parametrize(
+    ("formats", "expected"),
+    [
+        ([h264(1280, 720), h264(1920, 1080), AAC], "h264-1280x720+aac"),
+        ([both(1280, 720), both(1920, 1080)], "both-1280x720"),
+        ([h264(720, 1280), h264(1080, 1920), AAC], "h264-720x1280+aac"),
+        ([h264(1280, 720)], "h264-1280x720"),
+    ],
+)
+def test_the_smallest_is_taken_when_all_are_above_the_choice(formats, expected, settings):
+    assert pick("mp4", formats, settings, "360") == expected
+
+
+SURROUND = fmt("aac-51", acodec="mp4a.40.2", ext="m4a", abr=384, audio_channels=6)
+STEREO = {**AAC, "audio_channels": 2}
+
+
+@pytest.mark.parametrize("quality", ["best", "1080"])
+def test_stereo_is_preferred(quality, settings):
+    video = h264(1920, 1080)
+    assert pick("mp4", [video, SURROUND, STEREO], settings, quality) == "h264-1920x1080+aac"
+    assert pick("mp4", [video, SURROUND], settings, quality) == "h264-1920x1080+aac-51"
+    webm = {**OPUS, "audio_channels": 2}
+    loud = {**OPUS, "format_id": "opus-51", "abr": 400, "audio_channels": 6}
+    assert pick("mp4", [vp9(1920, 1080), loud, webm], settings, quality).endswith("+opus-160")
 
 
 def test_the_limit_is_the_setting(settings):
@@ -129,9 +227,8 @@ def test_the_limit_is_the_setting(settings):
     assert pick("mp4", [*LANDSCAPE, AAC], small) == "h264-640x360+aac"
 
 
-def test_mp4_never_exceeds_the_height_limit(settings):
-    with pytest.raises(ExtractorError, match="Requested format is not available"):
-        pick("mp4", [H264_2160, VP9_2160, AAC], settings)
+def test_mp3_source_is_not_a_huge_video(settings):
+    assert pick("mp3", [both(1280, 720), both(3840, 2160)], settings, "best") == "both-1280x720"
 
 
 @pytest.mark.parametrize(

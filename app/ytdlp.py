@@ -32,6 +32,10 @@ from app.errors import DownloadError, ErrorCode
 from app.settings import Settings
 
 Format = Literal["mp4", "mp3"]
+Quality = Literal["best", "2160", "1440", "1080", "720", "480", "360"]
+
+# 900 keeps cinema shapes apart: 1920x804 is sold as 1080p and 2560x1072 as 1440p.
+_STEPS = [2160, 1440, 1080, 900, 720, 480, 360]
 
 # Plugins are code from outside the lock file. yt-dlp reads this when the first instance starts.
 plugin_dirs.value = []
@@ -66,6 +70,13 @@ class _SilentLogger:
 
 
 class Downloader(YoutubeDL):
+    def process_video_result(self, info_dict, download=True):
+        # Sites can send half of an emoji, and yt-dlp cannot put that into a file name or a tag.
+        for key, value in info_dict.items():
+            if isinstance(value, str):
+                info_dict[key] = value.encode("utf-8", "replace").decode()
+        return super().process_video_result(info_dict, download)
+
     def _write_thumbnails(self, *args, **kwargs):
         try:
             return super()._write_thumbnails(*args, **kwargs)
@@ -95,23 +106,66 @@ def _is_silent(pp: FFmpegPostProcessor, path: str) -> bool:
     return bool(streams) and all(stream.get("codec_type") != "audio" for stream in streams)
 
 
-def _format_selector(fmt: Format, max_height: int) -> str:
+def _sizes(limit: int, above: int = 0) -> list[str]:
     # "1080p" means the shorter side, which is the width of a portrait video. yt-dlp has no field
     # for that, so every choice comes twice. "?" keeps formats whose size is unknown, which is
     # normal for direct links.
-    sizes = [f"[aspect_ratio<1][width<=?{max_height}]", f"[height<=?{max_height}]"]
-    if fmt == "mp3":
-        # The last choice has no limit, because the picture is thrown away.
-        return "/".join(["ba", *(f"b{size}" for size in sizes), "b"])
-    h264, aac = "[vcodec~='^(avc|h264)']", "[acodec~='^(mp4a|aac)']"
-    choices = [
-        f"bv*{h264}{{size}}+ba{aac}",
+    if above:
+        return [
+            f"[aspect_ratio<1][width<={limit}][width>{above}]",
+            f"[aspect_ratio>=?1][height<={limit}][height>{above}]",
+        ]
+    return [f"[aspect_ratio<1][width<=?{limit}]", f"[aspect_ratio>=?1][height<=?{limit}]"]
+
+
+def _expand(choices: list[str], sizes: list[str]) -> list[str]:
+    return [choice.replace("{size}", size) for choice in choices for size in sizes]
+
+
+def _video_choices() -> list[str]:
+    h264, av1 = "[vcodec~='^(avc|h264)']", "[vcodec~='^av0?1']"
+    aac, stereo = "[acodec~='^(mp4a|aac)']", "[audio_channels<=?2]"
+    any_sound, aac_sound = f"(ba{stereo}/ba)", f"(ba{aac}{stereo}/ba{aac})"
+    # HDR looks washed out in many players, so it is taken only when there is nothing else.
+    sdr = "[dynamic_range=?SDR]"
+    return [
+        f"bv*{h264}{{size}}+{aac_sound}",
         f"b{h264}{aac}{{size}}",
-        "bv*{size}+ba",
+        f"bv*{av1}{sdr}{{size}}+{aac_sound}",  # AV1 with AAC still makes an .mp4 file
+        f"bv*{sdr}{{size}}+{any_sound}",
+        f"bv*{{size}}+{any_sound}",
         "b{size}",
-        "bv*{size}",
     ]
-    return "/".join(choice.replace("{size}", size) for choice in choices for size in sizes)
+
+
+def _format_selector(fmt: Format, quality: Quality, settings: Settings) -> str:
+    if fmt == "mp3":
+        # The picture is thrown away, so a large one is only a last choice.
+        return "/".join(["ba", *_expand(["b{size}"], _sizes(min(settings.max_height, 1080))), "b"])
+
+    limit = settings.max_height
+    if quality != "best":
+        limit = min(limit, int(quality))
+    choices = _video_choices()
+
+    steps = []
+    if quality == "best" or limit > 1080:
+        # One step after the other, because H.264 must not win over a higher resolution.
+        bounds = [limit, *(step for step in _STEPS if step < limit)]
+        for upper, lower in itertools.pairwise(bounds):
+            steps += _expand(choices, _sizes(upper, lower))
+    steps += _expand([*choices, "bv*{size}"], _sizes(limit))
+    if limit < settings.max_height:
+        # Everything is larger than what the user chose.
+        smallest = ["wv*{size}+(ba[audio_channels<=?2]/ba)", "w{size}", "wv*{size}"]
+        steps += _expand(smallest, _sizes(settings.max_height))
+
+    # Some room is left for the sound. When nothing fits, the same choices without this limit
+    # lead to the error that says so.
+    cap = settings.file_cap_bytes * 95 // 100
+    fits = f"[filesize<=?{cap}][filesize_approx<=?{cap}]"
+    fitting = [re.sub(r"^([bw]v?\*?)", rf"\1{fits}", step) for step in steps]
+    return "/".join(fitting + steps)
 
 
 def _ffmpeg_input_args() -> dict[str, list[str]]:
@@ -124,10 +178,14 @@ def _ffmpeg_input_args() -> dict[str, list[str]]:
 
 
 def build_options(
-    fmt: Format, job_dir: Path, settings: Settings, hook: Callable[[dict], None]
+    fmt: Format,
+    quality: Quality,
+    job_dir: Path,
+    settings: Settings,
+    hook: Callable[[dict], None],
 ) -> dict:
     options = {
-        "format": _format_selector(fmt, settings.max_height),
+        "format": _format_selector(fmt, quality, settings),
         "paths": {"home": str(job_dir)},
         # Limited in bytes: file systems allow 255 and yt-dlp adds suffixes to partial files.
         "outtmpl": {"default": "%(title).180B.%(ext)s"},

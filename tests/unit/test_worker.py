@@ -33,10 +33,10 @@ def no_guard():
     pass
 
 
-def run(url, fmt, settings, guard=no_guard):
+def run(url, fmt, settings, guard=no_guard, quality="best"):
     job_dir = settings.data_dir / "job"
     events = queue.Queue()
-    run_download(url, fmt, job_dir, settings, events, guard=guard)
+    run_download(url, fmt, quality, job_dir, settings, events, guard=guard)
     received = []
     while not events.empty():
         received.append(events.get())
@@ -218,14 +218,28 @@ def with_title(monkeypatch, title):
     monkeypatch.setattr(worker, "_find_video", lambda *args: {**find(*args), "title": title})
 
 
-def test_title_with_half_an_emoji(site, settings, monkeypatch):
-    with_title(monkeypatch, "clip \ud83d end")
-    events, job_dir = run(site.add("/clip.mp4", b"x" * 5000), "mp4", settings)
+@pytest.mark.parametrize("kind", ["mp4", pytest.param("mp3", marks=MEDIA)])
+def test_title_with_half_an_emoji(kind, site, settings, request):
+    """The title comes from a real page, because yt-dlp itself fails on such a title."""
+    media = request.getfixturevalue("clip") if kind == "mp3" else b"x" * 5000
+    data = json.dumps(
+        {
+            "@context": "https://schema.org",
+            "@type": "VideoObject",
+            "name": "clip \ud83d end",
+            "description": "text \ud83d",
+            "contentUrl": site.add("/clip.mp4", media),
+        }
+    )
+    body = f'<html><script type="application/ld+json">{data}</script></html>'
+    events, job_dir = run(site.add("/page", body.encode(), "text/html"), kind, settings)
     assert Progress("downloading", None, "clip ? end") in events
     path = events[-1].path
     assert path.parent == job_dir
     assert path.name.startswith("clip ")
-    assert path.name.endswith(" end.mp4")
+    assert path.name.endswith(f" end.{kind}")
+    if kind == "mp3":
+        assert probe(path)["format"]["tags"]["title"] == "clip ? end"
 
 
 def test_long_title_is_cut_for_display_only(site, settings, monkeypatch):
@@ -347,7 +361,7 @@ BAD_COVERS = [
 def test_bad_cover_url_does_not_stop_the_download(cover, site, settings, tmp_path):
     """The conversion is left out, so this also runs where ffmpeg is missing."""
     url = page(site, site.add("/clip.mp4", b"x" * 100), cover)
-    options = build_options("mp3", tmp_path, settings, lambda event: None)
+    options = build_options("mp3", "best", tmp_path, settings, lambda event: None)
     options["postprocessors"] = []
     with Downloader(options) as ydl:
         ydl.extract_info(url)
@@ -377,9 +391,8 @@ def test_cleanup_that_cannot_list_the_folder_keeps_the_result(site, settings, mo
 
     monkeypatch.setattr(Path, "iterdir", refuse)
     events = queue.Queue()
-    run_download(
-        site.add("/v.mp4", b"x"), "mp4", settings.data_dir / "job", settings, events, no_guard
-    )
+    url, job_dir = site.add("/v.mp4", b"x"), settings.data_dir / "job"
+    run_download(url, "mp4", "best", job_dir, settings, events, no_guard)
     assert isinstance([events.get() for _ in range(events.qsize())][-1], Done)
 
 
@@ -441,7 +454,7 @@ hosts = set()
 sys.addaudithook(lambda e, a: e == "socket.connect" and hosts.add(a[1][0]))
 events = queue.Queue()
 settings = load_settings({"ALLOW_ANONYMOUS": "true"})
-run_download(sys.argv[1], sys.argv[3], Path(sys.argv[2]), settings, events)
+run_download(sys.argv[1], sys.argv[3], "best", Path(sys.argv[2]), settings, events)
 last = [events.get() for _ in range(events.qsize())][-1]
 assert hosts == {"127.0.0.1"}, hosts
 print(json.dumps([type(last).__name__, str(getattr(last, "code", ""))]))
@@ -632,7 +645,9 @@ def test_portrait_video_is_not_reduced(site, settings, sound, tmp_path):
         videos[width, height] = site.add(f"/{width}.mp4", path.read_bytes())
     videos[1440, 2560] = site.base + "/too-large.mp4"
 
-    events, _ = run(manifest(site, videos, site.add("/a.m4a", sound)), "mp4", settings)
+    url = manifest(site, videos, site.add("/a.m4a", sound))
+    events, _ = run(url, "mp4", settings, quality="1080")
+    assert events[-1].resolution == "1080×1920"
     streams = {s["codec_type"]: s for s in probe(events[-1].path)["streams"]}
     assert (streams["video"]["width"], streams["video"]["height"]) == (1080, 1920)
     assert streams["audio"]["codec_name"] == "aac"
@@ -643,7 +658,7 @@ def test_portrait_video_is_not_reduced(site, settings, sound, tmp_path):
 def test_separate_parts_are_merged(site, settings, silent_clip, sound):
     url = manifest(site, {(320, 240): site.add("/v.mp4", silent_clip)}, site.add("/a.m4a", sound))
     events, job_dir = run(url, "mp4", settings)
-    assert events[-1] == Done(job_dir / "v.mp4")
+    assert events[-1] == Done(job_dir / "v.mp4", "320×240")
     assert codecs(events[-1].path) == ["aac", "h264"]
     assert files(job_dir) == ["v.mp4"]
 
@@ -705,7 +720,7 @@ def test_ffmpeg_steps_do_not_follow_a_disguised_playlist(step, settings, clip, t
     disguised.write_bytes(concat("other.mp4"))
     ffmpeg("-i", disguised, "-c", "copy", tmp_path / "proof.mp4")
 
-    with Downloader(build_options("mp3", tmp_path, settings, lambda event: None)) as ydl:
+    with Downloader(build_options("mp3", "best", tmp_path, settings, lambda event: None)) as ydl:
         processor = get_postprocessor(step)(ydl)
         with pytest.raises(PostProcessingError):
             FFmpegPostProcessor.run_ffmpeg(
