@@ -9,6 +9,8 @@ from collections.abc import Callable
 from contextlib import suppress
 from multiprocessing.connection import Connection
 
+from app.logs import configure_logging
+
 log = logging.getLogger(__name__)
 
 # A forked child would inherit the locks and threads of the web server.
@@ -105,9 +107,4 @@ def _silence_output() -> None:
     os.dup2(null, 2)
     os.close(null)
 
-    handler = logging.StreamHandler(log_stream)
-    handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
-    logger = logging.getLogger("app")
-    logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
+    configure_logging(log_stream)

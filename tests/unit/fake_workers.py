@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from app.errors import ErrorCode
-from app.worker import Done, Failed, Progress
+from app.worker import Done, Failed, Progress, run_download
 
 SECRET = "secret-title"
 
@@ -156,3 +156,19 @@ def noisy(url, fmt, job_dir, settings, events):
     print("printed", url, file=sys.stderr, flush=True)
     subprocess.run(["sh", "-c", 'echo "$0"; echo "$0" >&2', url], check=True)
     raise RuntimeError(url)
+
+
+def odd_title(url, fmt, job_dir, settings, events):
+    """Sites can send half of an emoji, which UTF-8 cannot carry."""
+    events.put(Progress("downloading", 50, "clip \ud83d"))
+    time.sleep(600)
+
+
+def _no_guard():
+    pass
+
+
+def download_from(base, url, fmt, job_dir, settings, events):
+    """The real worker, but http://clip.example is a test server on this machine."""
+    url = url.replace("http://clip.example", base)
+    run_download(url, fmt, job_dir, settings, events, guard=_no_guard)

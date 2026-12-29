@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video downloader</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #f4f5f3;
+  --card: #ffffff;
+  --text: #1d2522;
+  --soft: #57625d;
+  --line: #ccd3cf;
+  --field: #7d8a84;
+  --accent: #17654f;
+  --accent-hover: #104d3c;
+  --on-accent: #ffffff;
+  --track: #dfe5e1;
+  --error: #a3271c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #141816;
+    --card: #1e2421;
+    --text: #e8edea;
+    --soft: #a5b1ab;
+    --line: #38423d;
+    --field: #7b8983;
+    --accent: #7fd1b5;
+    --accent-hover: #a0e0c9;
+    --on-accent: #0d2a20;
+    --track: #35403a;
+    --error: #ff9c8f;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text);
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+main {
+  max-width: 36rem;
+  margin: 0 auto;
+  padding: clamp(1.5rem, 10vh, 6rem) 1rem 2rem;
+}
+h1 { margin: 0 0 1.5rem; font-size: 1.5rem; line-height: 1.25; }
+p { margin: 0; overflow-wrap: anywhere; }
+label { display: block; margin-bottom: 0.375rem; font-weight: 600; }
+input, button, .download {
+  width: 100%;
+  min-height: 3rem;
+  border: 1px solid var(--field);
+  border-radius: 0.5rem;
+  font: inherit;
+}
+input { padding: 0 0.875rem; background: var(--card); color: var(--text); }
+input::placeholder { color: var(--soft); opacity: 1; }
+button, .download {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 1rem;
+  background: transparent;
+  color: var(--text);
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+button:hover { border-color: var(--text); }
+.main, .download { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
+.main:hover, .download:hover { border-color: var(--accent-hover); background: var(--accent-hover); }
+button:disabled { border-color: var(--line); background: var(--track); color: var(--soft); cursor: default; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; margin-top: 0.75rem; }
+.message { margin-top: 1rem; }
+.message button { width: auto; margin-top: 0.75rem; }
+.error { color: var(--error); }
+.job {
+  margin-top: 1.5rem;
+  padding: 1.25rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--card);
+}
+.name { margin-bottom: 0.25rem; font-weight: 600; }
+.state { display: flex; justify-content: space-between; gap: 1rem; }
+#percent { font-variant-numeric: tabular-nums; }
+progress {
+  display: block;
+  width: 100%;
+  height: 0.5rem;
+  margin-top: 0.75rem;
+  border: 0;
+  border-radius: 0.25rem;
+  overflow: hidden;
+  appearance: none;
+  background: var(--track);
+}
+progress::-webkit-progress-bar { background: transparent; }
+progress::-webkit-progress-value { background: var(--accent); }
+progress::-moz-progress-bar { background: var(--accent); }
+progress:indeterminate {
+  background: linear-gradient(var(--accent), var(--accent)) no-repeat 0 0 / 35% 100% var(--track);
+  animation: slide 1.6s ease-in-out infinite alternate;
+}
+progress:indeterminate::-moz-progress-bar { background: transparent; }
+@keyframes slide { to { background-position: 100% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  progress:indeterminate { animation-duration: 8s; }
+}
+.actions { display: grid; gap: 0.75rem; margin-top: 1.25rem; }
+.note { margin-top: 1rem; color: var(--soft); font-size: 0.9375rem; }
+.announcer { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Video downloader</h1>
+
+  <form id="form">
+    <label for="url">Video link</label>
+    <input id="url" type="text" inputmode="url" placeholder="https://" required
+      autocomplete="off" autocapitalize="none" spellcheck="false">
+    <div class="pair">
+      <button class="main" type="submit" value="mp4">Video</button>
+      <button class="main" type="submit" value="mp3">MP3</button>
+    </div>
+  </form>
+  <noscript><p class="message error">This page needs JavaScript.</p></noscript>
+
+  <div class="message" id="message" hidden>
+    <p id="message-text"></p>
+    <button id="reload" type="button" hidden>Reload page</button>
+  </div>
+
+  <section class="job" id="job" aria-label="Current download" hidden>
+    <p class="name" id="name"></p>
+    <p class="state"><span id="state"></span><span id="percent"></span></p>
+    <progress id="progress" max="100" aria-label="Download progress"></progress>
+    <div class="actions" id="actions">
+      <a class="download" id="download">Download file</a>
+      <button id="remove" type="button"></button>
+    </div>
+    <p class="note" id="keep-open">Keep this page open and in front until the file is downloaded.</p>
+    <p class="note" id="replace">Starting another download deletes this file.</p>
+  </section>
+
+  <p class="announcer" id="announcer" role="status"></p>
+</main>
+<script>
+"use strict";
+
+const RUNNING_INTERVAL = 2000;
+const READY_INTERVAL = 30000;
+const REQUEST_TIMEOUT = 15000;
+const MAX_FAILURES = 5;
+
+const STATES = {
+  queued: "Starting",
+  downloading: "Downloading",
+  converting: "Converting. This can take a few minutes.",
+  ready: "Ready",
+};
+
+const $ = (id) => document.getElementById(id);
+const form = $("form");
+const urlBox = $("url");
+
+let job = null;
+let busy = false; // a start or delete request is on its way
+let message = { text: "" };
+let timer;
+let failures = 0;
+
+class LoginError extends Error {}
+
+const isRunning = () => job !== null && job.state !== "ready" && job.state !== "failed";
+
+function render() {
+  for (const button of form.querySelectorAll("button")) {
+    button.disabled = busy || isRunning();
+  }
+
+  $("message").hidden = !message.text;
+  $("message-text").textContent = message.text;
+  $("message-text").classList.toggle("error", Boolean(message.error));
+  $("reload").hidden = !message.reload;
+
+  $("job").hidden = job === null;
+  let state = "";
+  if (job) {
+    const ready = job.state === "ready";
+    const failed = job.state === "failed";
+    const percentKnown = job.state === "downloading" && job.percent !== null;
+    state = failed ? job.error.message : STATES[job.state];
+
+    $("name").textContent = job.file_name || job.title || "";
+    $("name").hidden = !$("name").textContent;
+    $("state").textContent = state;
+    $("state").classList.toggle("error", failed);
+    $("percent").textContent = percentKnown ? `${Math.floor(job.percent)}%` : "";
+
+    $("progress").hidden = !isRunning();
+    if (percentKnown) {
+      $("progress").value = job.percent;
+    } else {
+      $("progress").removeAttribute("value");
+    }
+
+    $("actions").hidden = failed;
+    $("download").hidden = !ready;
+    if (ready) {
+      $("download").href = `/jobs/${job.id}/file`;
+    }
+    $("remove").textContent = ready ? "Delete file" : "Cancel";
+    $("keep-open").hidden = failed;
+    $("replace").hidden = !ready;
+  }
+
+  // Only when it changed, or a screen reader could repeat it on every poll.
+  const news = [message.text, state].filter(Boolean).join(" ");
+  if ($("announcer").textContent !== news) {
+    $("announcer").textContent = news;
+  }
+}
+
+async function request(path, options) {
+  // An expired login answers with a redirect to another site, which a script cannot follow.
+  const response = await fetch(path, { redirect: "manual", ...options });
+  if (response.type === "opaqueredirect" || response.status === 401 || response.status === 403) {
+    throw new LoginError();
+  }
+  if (response.status >= 500) {
+    throw new Error("server error");
+  }
+  return response;
+}
+
+function explain(error, otherwise) {
+  message = error instanceof LoginError
+    ? { text: "Your login may have expired. Reload the page to sign in again.", error: true, reload: true }
+    : { text: otherwise, error: true };
+}
+
+// The address keeps the ID, so that a reload finds the job again.
+function follow(next) {
+  clearTimeout(timer);
+  job = next;
+  failures = 0;
+  history.replaceState(null, "", location.pathname + (job ? `#${job.id}` : ""));
+  render();
+  if (job && job.state !== "failed") {
+    poll();
+  }
+}
+
+async function poll() {
+  const { id } = job;
+  let response;
+  let latest;
+  let problem;
+  try {
+    response = await request(`/jobs/${id}`, { signal: AbortSignal.timeout(REQUEST_TIMEOUT) });
+    latest = await response.json();
+  } catch (error) {
+    problem = error;
+  }
+  if (!job || job.id !== id) {
+    return; // cancelled or replaced in the meantime
+  }
+
+  if (problem) {
+    retryOrStop(problem);
+  } else if (response.ok) {
+    failures = 0;
+    job = latest;
+    render();
+    if (job.state !== "failed") {
+      timer = setTimeout(poll, isRunning() ? RUNNING_INTERVAL : READY_INTERVAL);
+    }
+  } else {
+    message = {
+      text: "This download is no longer on the server. It expired, or the server restarted. Please start it again.",
+      error: true,
+    };
+    follow(null);
+  }
+}
+
+function retryOrStop(problem) {
+  failures += 1;
+  if (!(problem instanceof LoginError) && failures < MAX_FAILURES) {
+    timer = setTimeout(poll, failures * RUNNING_INTERVAL);
+    return;
+  }
+  explain(problem, "The connection to the server was lost. Reload the page to check again.");
+  message.reload = true;
+  if (isRunning()) {
+    job = null; // the address still has the ID for the reload
+  }
+  render();
+}
+
+async function start(format) {
+  const earlier = job && job.state === "ready" ? job : null;
+  let next = earlier;
+  clearTimeout(timer);
+  job = null;
+  busy = true;
+  message = { text: "Starting" };
+  render();
+  try {
+    const response = await request("/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: urlBox.value, format }),
+    });
+    const answer = await response.json();
+    if (response.ok) {
+      next = answer;
+      message = { text: "" };
+    } else if (response.status === 409) {
+      next = { id: answer.id, state: "queued", percent: null };
+      message = { text: "Another download was already running, so this page shows that one." };
+    } else {
+      message = { text: answer.message, error: true };
+    }
+  } catch (error) {
+    explain(error, "The server could not be reached. Please try again.");
+  }
+  busy = false;
+  follow(next);
+}
+
+async function remove() {
+  const earlier = job;
+  const ready = earlier.state === "ready";
+  let next = earlier;
+  clearTimeout(timer);
+  job = null;
+  busy = true;
+  message = { text: ready ? "Deleting" : "Cancelling" };
+  render();
+  try {
+    await request(`/jobs/${earlier.id}`, { method: "DELETE" });
+    next = null; // a 404 means that it is gone already
+    message = { text: ready ? "File deleted." : "Download cancelled." };
+  } catch (error) {
+    explain(error, "The server could not be reached. Please try again.");
+  }
+  busy = false;
+  follow(next);
+  urlBox.focus();
+}
+
+form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  start(event.submitter ? event.submitter.value : "mp4");
+});
+$("remove").addEventListener("click", remove);
+$("reload").addEventListener("click", () => location.reload());
+
+const savedId = location.hash.slice(1);
+if (/^[0-9a-f]{32}$/.test(savedId)) {
+  follow({ id: savedId, state: "queued", percent: null });
+} else {
+  render();
+}
+</script>
+</body>
+</html>
