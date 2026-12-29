@@ -1,0 +1,279 @@
+"""Everything that depends on how yt-dlp behaves: options, checks and error mapping."""
+
+import itertools
+import re
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+from yt_dlp import YoutubeDL
+from yt_dlp.downloader import get_suitable_downloader
+from yt_dlp.downloader.bunnycdn import BunnyCdnFD
+from yt_dlp.downloader.dash import DashSegmentsFD
+from yt_dlp.downloader.f4m import F4mFD
+from yt_dlp.downloader.hls import HlsFD
+from yt_dlp.downloader.http import HttpFD
+from yt_dlp.downloader.ism import IsmFD
+from yt_dlp.downloader.soop import SoopVodFD
+from yt_dlp.globals import plugin_dirs, postprocessors
+from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+from yt_dlp.utils import (
+    ExtractorError,
+    GeoRestrictedError,
+    UnsupportedError,
+    UserNotLive,
+    YoutubeDLError,
+)
+
+from app.errors import DownloadError, ErrorCode
+from app.settings import Settings
+
+Format = Literal["mp4", "mp3"]
+
+# Plugins are code from outside the lock file. yt-dlp reads this when the first instance starts.
+plugin_dirs.value = []
+
+_NATIVE = {"default": "native"}
+
+# These download inside this process, so the address guard sees every connection.
+# Anything else may start ffmpeg, rtmpdump or another program that the guard cannot see.
+_GUARDED_DOWNLOADERS = {HttpFD, HlsFD, DashSegmentsFD, IsmFD, F4mFD, BunnyCdnFD, SoopVodFD}
+
+# A server can send a playlist named like a media file. By default ffmpeg follows a concat list
+# to other local files, and nothing stops it from opening a URL that it is given directly.
+# So inputs are limited to local files in real media containers.
+_FFMPEG_INPUT_LIMITS = [
+    "-protocol_whitelist",
+    "file",
+    "-format_whitelist",
+    "mov,mp4,matroska,webm,mpegts,mpeg,mpegvideo,flv,avi,asf,ogg,mp3,aac,ac3,eac3,flac,wav,aiff,"
+    "caf,amr,h264,hevc,image2,jpeg_pipe,png_pipe,webp_pipe,gif",
+]
+
+_OPTIONAL_POSTPROCESSORS = {"Metadata", "EmbedThumbnail"}
+
+
+class _SilentLogger:
+    """yt-dlp messages contain URLs and titles, which must not reach the logs."""
+
+    def debug(self, message):
+        pass
+
+    info = warning = error = debug
+
+
+class Downloader(YoutubeDL):
+    def run_pp(self, pp, infodict):
+        try:
+            return super().run_pp(pp, infodict)
+        except Exception:
+            # Broken cover art or tags must not cost the user a good audio file.
+            if pp.pp_key() in _OPTIONAL_POSTPROCESSORS:
+                return infodict
+            raise
+
+
+def _format_selector(fmt: Format, max_height: int) -> str:
+    # "?" keeps formats whose height is unknown, which is normal for direct links.
+    height = f"[height<=?{max_height}]"
+    if fmt == "mp3":
+        return f"ba/b{height}"
+    h264, aac = "[vcodec~='^(avc|h264)']", "[acodec~='^(mp4a|aac)']"
+    return "/".join(
+        [
+            f"bv*{h264}{height}+ba{aac}",
+            f"b{h264}{aac}{height}",
+            f"bv*{height}+ba",
+            f"b{height}",
+            f"bv*{height}",
+        ]
+    )
+
+
+def _ffmpeg_input_args() -> dict[str, list[str]]:
+    # yt-dlp has no key that covers every step, so each ffmpeg step is named.
+    return {
+        f"{step.pp_key().lower()}+ffmpeg_i": _FFMPEG_INPUT_LIMITS
+        for step in postprocessors.value.values()
+        if issubclass(step, FFmpegPostProcessor)
+    }
+
+
+def build_options(
+    fmt: Format, job_dir: Path, settings: Settings, hook: Callable[[dict], None]
+) -> dict:
+    options = {
+        "format": _format_selector(fmt, settings.max_height),
+        "paths": {"home": str(job_dir)},
+        # Limited in bytes: file systems allow 255 and yt-dlp adds suffixes to partial files.
+        "outtmpl": {"default": "%(title).180B.%(ext)s"},
+        "windowsfilenames": True,
+        "noplaylist": True,
+        # Two entries are enough to know that a link is a real playlist.
+        "playlist_items": "1:2",
+        "extract_flat": "in_playlist",
+        "match_filter": _refuse_before_selection,
+        "external_downloader": _NATIVE,
+        # yt-dlp hands some HLS streams to ffmpeg after the download has started, whatever the
+        # option above says. This makes ffmpeg refuse the network in that case too.
+        "external_downloader_args": {"ffmpeg_i": _FFMPEG_INPUT_LIMITS},
+        "postprocessor_args": _ffmpeg_input_args(),
+        # The default skips missing fragments and delivers a damaged file as a success.
+        "skip_unavailable_fragments": False,
+        "retries": 5,
+        "fragment_retries": 5,
+        "proxy": "",
+        "cachedir": False,
+        "remote_components": [],
+        "js_runtimes": {"deno": {}},
+        "logger": _SilentLogger(),
+        "quiet": True,
+        "noprogress": True,
+        "progress_hooks": [hook],
+        "postprocessor_hooks": [hook],
+    }
+    if fmt == "mp3":
+        options["writethumbnail"] = True
+        options["postprocessors"] = [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": str(settings.mp3_bitrate_kbps),
+            },
+            {"key": "FFmpegMetadata", "add_chapters": False, "add_infojson": False},
+            {"key": "EmbedThumbnail"},
+        ]
+    return options
+
+
+def select_video(info: dict) -> dict:
+    if info.get("_type", "video") not in ("playlist", "multi_video"):
+        return info
+    entries = list(itertools.islice(info.get("entries") or (), 2))
+    if len(entries) > 1 or (info.get("playlist_count") or 0) > 1:
+        raise DownloadError(ErrorCode.PLAYLIST)
+    if not entries or not entries[0]:
+        raise DownloadError(ErrorCode.UNAVAILABLE)
+    return entries[0]
+
+
+def _refuse_live(info: dict) -> None:
+    if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+        raise DownloadError(ErrorCode.LIVE)
+
+
+def _refuse_before_selection(info: dict, *, incomplete) -> None:
+    """Refuse what would otherwise surface as a vague "format is not available"."""
+    if (info.get("n_entries") or 0) > 1:
+        raise DownloadError(ErrorCode.PLAYLIST)
+    if incomplete is True:  # a playlist entry that has not been looked up yet
+        return
+    _refuse_live(info)
+    formats = info.get("formats") or [info]
+    only_images = all(f.get("vcodec") == f.get("acodec") == "none" for f in formats)
+    if info.get("_has_drm") and only_images:
+        raise DownloadError(ErrorCode.DRM)
+
+
+def check_video(info: dict, settings: Settings) -> None:
+    _refuse_live(info)
+    # yt-dlp cuts clips with an ffmpeg that reads from the network.
+    if info.get("section_start") or info.get("section_end"):
+        raise DownloadError(ErrorCode.UNSUPPORTED_SITE)
+
+    parts = info.get("requested_formats") or [info]
+    for part in parts:
+        # "maybe" means yt-dlp could not tell, and the download itself will show it.
+        if part.get("has_drm") not in (None, False, "maybe"):
+            raise DownloadError(ErrorCode.DRM)
+        if not part.get("url"):
+            raise DownloadError(ErrorCode.DRM if info.get("_has_drm") else ErrorCode.UNAVAILABLE)
+
+        # A copy, because yt-dlp writes the protocol back into what it is given.
+        merged = {**info, **part}
+        downloader = get_suitable_downloader(merged, {"external_downloader": _NATIVE})
+        if downloader not in _GUARDED_DOWNLOADERS or urlsplit(part["url"]).scheme.lower() not in (
+            "http",
+            "https",
+            "data",
+        ):
+            raise DownloadError(ErrorCode.UNSUPPORTED_SITE)
+
+    if sum(part.get("filesize") or 0 for part in parts) > settings.file_cap_bytes:
+        raise DownloadError(ErrorCode.TOO_LARGE)
+
+
+# The first match wins, so narrow wording comes before the general wording it contains.
+_MESSAGES: list[tuple[str, ErrorCode]] = [
+    (r"unsupported url", ErrorCode.UNSUPPORTED_SITE),
+    (r"browser impersonation|tls fingerprint", ErrorCode.UNSUPPORTED_SITE),
+    (r"ffmpeg exited with code", ErrorCode.UNSUPPORTED_SITE),
+    (r"drm protected", ErrorCode.DRM),
+    (r"not a bot|anti-bot|captcha", ErrorCode.BLOCKED),
+    (r"rate-limited|rate limit|try again later", ErrorCode.BLOCKED),
+    (r"ip address is (blocked|unable)|request has been blocked", ErrorCode.BLOCKED),
+    (r"available (in your country|from your location)", ErrorCode.BLOCKED),
+    (r"http error (403|429)", ErrorCode.BLOCKED),
+    (r"live event will begin|premieres in|premiere will begin", ErrorCode.LIVE),
+    (r"not currently live|live event is scheduled", ErrorCode.LIVE),
+    (r"private video|is private|members-only|join this channel", ErrorCode.PRIVATE_OR_LOGIN),
+    (r"sign in|log in|logged[- ]in|login required|--cookies", ErrorCode.PRIVATE_OR_LOGIN),
+    (r"registered users|age-restricted|requires authentication", ErrorCode.PRIVATE_OR_LOGIN),
+    (r"http error 401", ErrorCode.PRIVATE_OR_LOGIN),
+    (r"(video|tweet|content|post) (is )?unavailable", ErrorCode.UNAVAILABLE),
+    (r"has been (removed|deleted)|no longer available", ErrorCode.UNAVAILABLE),
+    (r"(video|content|format) is(n't| not) available", ErrorCode.UNAVAILABLE),
+    (r"no video formats found", ErrorCode.UNAVAILABLE),
+    (r"http error (404|410)", ErrorCode.UNAVAILABLE),
+]
+
+_TYPES: list[tuple[type[Exception], ErrorCode]] = [
+    (UnsupportedError, ErrorCode.UNSUPPORTED_SITE),
+    (GeoRestrictedError, ErrorCode.BLOCKED),
+    (UserNotLive, ErrorCode.LIVE),
+]
+
+
+def _related(exc: BaseException) -> Iterator[BaseException]:
+    """The error and everything it wraps, in all the places where yt-dlp keeps the original."""
+    seen: set[int] = set()
+    pending = [exc]
+    while pending:
+        current = pending.pop(0)
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        pending += [
+            (getattr(current, "exc_info", None) or (None, None))[1],
+            getattr(current, "cause", None),
+            *getattr(current, "unexpected_errors", ()),
+            current.__cause__,
+            current.__context__,
+        ]
+
+
+def _text(exc: BaseException) -> str:
+    if isinstance(exc, ExtractorError):
+        return exc.orig_msg  # without the video ID, which can contain any word
+    if not isinstance(exc, YoutubeDLError):
+        return ""
+    if (getattr(exc, "exc_info", None) or (None, None))[1] is not None:
+        return ""  # repeats the wrapped error, with the video ID added
+    return str(exc)
+
+
+def classify(exc: Exception) -> ErrorCode:
+    errors = list(_related(exc))
+    for error in errors:
+        if isinstance(error, DownloadError):
+            return error.code
+    for kind, code in _TYPES:
+        if any(isinstance(error, kind) for error in errors):
+            return code
+    text = "\n".join(_text(error) for error in errors).lower()
+    for pattern, code in _MESSAGES:
+        if re.search(pattern, text):
+            return code
+    return ErrorCode.FAILED

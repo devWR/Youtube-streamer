@@ -1,0 +1,367 @@
+import sys
+from pathlib import Path
+
+import pytest
+from yt_dlp.networking.exceptions import NoSupportingHandlers
+from yt_dlp.utils import (
+    DownloadError as YtDlpDownloadError,
+)
+from yt_dlp.utils import (
+    ExtractorError,
+    GeoRestrictedError,
+    UnsupportedError,
+    UserNotLive,
+)
+
+from app.errors import DownloadError, ErrorCode
+from app.ytdlp import Downloader, build_options, check_video, classify, select_video
+
+
+def options(fmt, settings, tmp_path=Path("/jobs/one")):
+    return build_options(fmt, tmp_path, settings, lambda event: None)
+
+
+def fmt(format_id, *, vcodec="none", acodec="none", height=None, ext="mp4", **extra):
+    return {
+        "format_id": format_id,
+        "url": f"https://media.example/{format_id}",
+        "vcodec": vcodec,
+        "acodec": acodec,
+        "height": height,
+        "ext": ext,
+        "protocol": "https",
+        **extra,
+    }
+
+
+def pick(kind, formats, settings):
+    """Let the real yt-dlp selector choose, without any network use."""
+    with Downloader(options(kind, settings)) as ydl:
+        info = ydl.process_ie_result(
+            {
+                "id": "x",
+                "title": "t",
+                "extractor": "test",
+                "webpage_url": "https://media.example/x",
+                "formats": formats,
+            },
+            download=False,
+        )
+    return info["format_id"]
+
+
+H264_720 = fmt("h264-720", vcodec="avc1.64001f", height=720)
+H264_1080 = fmt("h264-1080", vcodec="avc1.640028", height=1080)
+H264_2160 = fmt("h264-2160", vcodec="avc1.640033", height=2160)
+VP9_1080 = fmt("vp9-1080", vcodec="vp9", height=1080, ext="webm")
+VP9_2160 = fmt("vp9-2160", vcodec="vp9", height=2160, ext="webm")
+AAC = fmt("aac", acodec="mp4a.40.2", ext="m4a", abr=128)
+OPUS = fmt("opus-160", acodec="opus", ext="webm", abr=160)
+
+
+@pytest.mark.parametrize(
+    ("formats", "expected"),
+    [
+        ([H264_720, H264_1080, H264_2160, VP9_1080, VP9_2160, AAC, OPUS], "h264-1080+aac"),
+        ([H264_720, VP9_1080, AAC, OPUS], "h264-720+aac"),
+        ([VP9_1080, VP9_2160, OPUS], "vp9-1080+opus-160"),
+        ([fmt("both", vcodec="avc1", acodec="mp4a", height=720), VP9_1080], "both"),
+        ([fmt("unknown", vcodec=None, acodec=None)], "unknown"),
+        ([H264_720], "h264-720"),
+        ([VP9_1080, VP9_2160], "vp9-1080"),
+    ],
+)
+def test_mp4_format_choice(formats, expected, settings):
+    assert pick("mp4", formats, settings) == expected
+
+
+def test_mp4_never_exceeds_the_height_limit(settings):
+    with pytest.raises(ExtractorError, match="Requested format is not available"):
+        pick("mp4", [H264_2160, VP9_2160, AAC], settings)
+
+
+@pytest.mark.parametrize(
+    ("formats", "expected"),
+    [
+        ([H264_1080, AAC], "aac"),
+        ([fmt("both", vcodec="avc1", acodec="mp4a", height=720)], "both"),
+    ],
+)
+def test_mp3_format_choice(formats, expected, settings):
+    assert pick("mp3", formats, settings) == expected
+
+
+def test_every_mp4_alternative_has_the_height_limit(settings):
+    for alternative in options("mp4", settings)["format"].split("/"):
+        assert "[height<=?1080]" in alternative
+
+
+def test_mp3_postprocessors(settings):
+    opts = options("mp3", settings)
+    audio, metadata, cover = opts["postprocessors"]
+    assert audio == {
+        "key": "FFmpegExtractAudio",
+        "preferredcodec": "mp3",
+        "preferredquality": "192",
+    }
+    assert metadata["key"] == "FFmpegMetadata"
+    assert cover["key"] == "EmbedThumbnail"
+    assert opts["writethumbnail"] is True
+
+
+def test_mp4_does_not_fetch_a_thumbnail(settings):
+    opts = options("mp4", settings)
+    assert not opts.get("writethumbnail")
+    assert not opts.get("postprocessors")
+
+
+def test_isolation_options(settings):
+    opts = options("mp4", settings)
+    assert opts["noplaylist"] is True
+    assert opts["external_downloader"] == {"default": "native"}
+    assert opts["proxy"] == ""
+    assert opts["cachedir"] is False
+    assert opts["remote_components"] == []
+    assert not {"cookiefile", "cookiesfrombrowser", "usenetrc"} & opts.keys()
+
+
+def test_proxy_environment_is_ignored(settings, monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:1")
+    with Downloader(options("mp4", settings)) as ydl:
+        assert ydl.proxies == {"all": "__noproxy__"}
+
+
+def test_plugins_are_not_loaded(settings, tmp_path, monkeypatch):
+    package = tmp_path / "yt_dlp_plugins" / "extractor"
+    package.mkdir(parents=True)
+    marker = tmp_path / "loaded"
+    (package / "evil.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    from yt_dlp.globals import all_plugins_loaded
+
+    monkeypatch.setattr(all_plugins_loaded, "value", False)
+    with Downloader(options("mp4", settings)):
+        pass
+    assert not marker.exists()
+
+
+def test_deno_comes_from_the_virtual_environment(settings):
+    with Downloader(options("mp4", settings)) as ydl:
+        info = ydl._js_runtimes["deno"].info
+    assert info.supported
+    assert Path(info.path).is_relative_to(sys.prefix)
+
+
+def test_nothing_is_printed(settings, capfd):
+    with Downloader(options("mp4", settings)) as ydl:
+        ydl.to_screen("https://media.example/secret")
+        ydl.report_warning("https://media.example/secret")
+        with pytest.raises(YtDlpDownloadError):
+            ydl.report_error("https://media.example/secret")
+    captured = capfd.readouterr()
+    assert captured.out == captured.err == ""
+
+
+@pytest.mark.parametrize(
+    "title", ["\U0001f3ac" * 300, "../../etc/passwd", "a/b\\c:d", "...", "x" * 900]
+)
+def test_file_name_is_short_and_stays_in_the_job_folder(title, settings, tmp_path):
+    with Downloader(options("mp4", settings, tmp_path)) as ydl:
+        path = Path(ydl.prepare_filename({"id": "x", "title": title, "ext": "mp4"}))
+    assert path.parent == tmp_path
+    assert len(path.name.encode()) <= 200
+
+
+# --- select_video ---
+
+
+def test_select_video_returns_a_plain_video():
+    video = {"id": "a"}
+    assert select_video(video) is video
+
+
+@pytest.mark.parametrize("kind", ["playlist", "multi_video"])
+def test_select_video_accepts_one_entry(kind):
+    video = {"id": "a"}
+    assert select_video({"_type": kind, "entries": [video]}) is video
+
+
+@pytest.mark.parametrize(
+    "info",
+    [
+        {"_type": "playlist", "entries": [{"id": "a"}, {"id": "b"}]},
+        {"_type": "multi_video", "entries": [{"id": "a"}, {"id": "b"}]},
+        {"_type": "playlist", "entries": [{"id": "a"}], "playlist_count": 40},
+        {"_type": "playlist", "entries": [None, {"id": "b"}]},
+    ],
+)
+def test_select_video_refuses_more_entries(info):
+    with pytest.raises(DownloadError) as caught:
+        select_video(info)
+    assert caught.value.code == ErrorCode.PLAYLIST
+
+
+def test_select_video_reads_at_most_two_entries():
+    def entries():
+        yield {"id": "a"}
+        yield {"id": "b"}
+        raise AssertionError("read a third entry")
+
+    with pytest.raises(DownloadError) as caught:
+        select_video({"_type": "playlist", "entries": entries()})
+    assert caught.value.code == ErrorCode.PLAYLIST
+
+
+@pytest.mark.parametrize("entries", [[], [None]])
+def test_select_video_with_nothing_inside(entries):
+    with pytest.raises(DownloadError) as caught:
+        select_video({"_type": "playlist", "entries": entries})
+    assert caught.value.code == ErrorCode.UNAVAILABLE
+
+
+# --- check_video ---
+
+
+def video(**extra):
+    return {"id": "x", "url": "https://media.example/v", "protocol": "https", "ext": "mp4", **extra}
+
+
+@pytest.mark.parametrize(
+    ("info", "code"),
+    [
+        (video(is_live=True), ErrorCode.LIVE),
+        (video(live_status="is_live"), ErrorCode.LIVE),
+        (video(live_status="is_upcoming"), ErrorCode.LIVE),
+        (video(has_drm=True), ErrorCode.DRM),
+        ({"id": "x", "_has_drm": True, "formats": []}, ErrorCode.DRM),
+        (video(requested_formats=[H264_720, {**AAC, "has_drm": True}]), ErrorCode.DRM),
+        (video(filesize=1_500_000_001), ErrorCode.TOO_LARGE),
+        (
+            video(
+                requested_formats=[
+                    {**H264_720, "filesize": 1_400_000_000},
+                    {**AAC, "filesize": 200_000_000},
+                ]
+            ),
+            ErrorCode.TOO_LARGE,
+        ),
+        (video(protocol="websocket_frag"), ErrorCode.UNSUPPORTED_SITE),
+        (video(protocol="rtmp"), ErrorCode.UNSUPPORTED_SITE),
+        (video(protocol="rtmp_ffmpeg"), ErrorCode.UNSUPPORTED_SITE),
+        (video(protocol="niconico_live"), ErrorCode.UNSUPPORTED_SITE),
+        (video(protocol="mhtml"), ErrorCode.UNSUPPORTED_SITE),
+        (video(url="rtsp://media.example/v", protocol="rtsp"), ErrorCode.UNSUPPORTED_SITE),
+        (video(url="ftp://media.example/v", protocol="ftp"), ErrorCode.UNSUPPORTED_SITE),
+        (video(section_start=10, section_end=20), ErrorCode.UNSUPPORTED_SITE),
+        (
+            video(requested_formats=[H264_720, {**AAC, "protocol": "websocket_frag"}]),
+            ErrorCode.UNSUPPORTED_SITE,
+        ),
+    ],
+)
+def test_check_video_refuses(info, code, settings):
+    with pytest.raises(DownloadError) as caught:
+        check_video(info, settings)
+    assert caught.value.code == code
+
+
+@pytest.mark.parametrize(
+    "info",
+    [
+        video(),
+        video(live_status="was_live"),
+        video(filesize=1_500_000_000),
+        # An estimate can be far off, so only the running count decides.
+        video(filesize_approx=9_000_000_000),
+        video(has_drm="maybe"),
+        video(_has_drm=True),
+        video(protocol="m3u8"),
+        video(protocol="m3u8_native"),
+        video(protocol="http_dash_segments"),
+        video(requested_formats=[H264_720, AAC]),
+    ],
+)
+def test_check_video_accepts(info, settings):
+    check_video(info, settings)
+
+
+# --- classify ---
+
+
+@pytest.mark.parametrize(
+    ("text", "code"),
+    [
+        ("Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies", "blocked"),
+        ("Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies", "blocked"),
+        ("Unable to download webpage: HTTP Error 429: Too Many Requests", "blocked"),
+        ("unable to download video data: HTTP Error 403: Forbidden", "blocked"),
+        (
+            "This content isn't available, try again later. The current session has been "
+            "rate-limited by YouTube for up to an hour.",
+            "blocked",
+        ),
+        ("Got HTTP Error 403 caused by Cloudflare anti-bot challenge; see  https://x", "blocked"),
+        ("Your IP address is blocked from accessing this post", "blocked"),
+        ("X. YouTube is requiring a captcha challenge before playback", "blocked"),
+        ("Private video. Sign in if you've been granted access to this video", "private_or_login"),
+        ("Video unavailable. This video is private", "private_or_login"),
+        ("Sign in to confirm your age. This video may be inappropriate", "private_or_login"),
+        ("This video is only available for registered users. Use --cookies", "private_or_login"),
+        ("Join this channel to get access to members-only content", "private_or_login"),
+        ("Unable to download JSON metadata: HTTP Error 401: Unauthorized", "private_or_login"),
+        ("Video unavailable. This video has been removed by the uploader", "unavailable"),
+        ("Video unavailable", "unavailable"),
+        ("Unable to download webpage: HTTP Error 404: Not Found", "unavailable"),
+        ("Requested format is not available. Use --list-formats", "unavailable"),
+        ("No video formats found!", "unavailable"),
+        ("This live event will begin in 3 hours.", "live"),
+        ("Premieres in 5 hours", "live"),
+        ("The channel is not currently live", "live"),
+        ("This video is DRM protected", "drm"),
+        ("This format is DRM protected; Try selecting another format with --format", "drm"),
+        ("Unsupported URL: https://media.example/private-video", "unsupported_site"),
+        ('Unable to handle request: Unsupported url scheme: "ftp" (requests)', "unsupported_site"),
+        ("ffmpeg exited with code 8", "unsupported_site"),
+        ("This request requires browser impersonation, however you may be", "unsupported_site"),
+        ("Unable to download webpage: HTTP Error 503: Service Unavailable", "failed"),
+        ("Something nobody has seen before", "failed"),
+        ("", "failed"),
+    ],
+)
+def test_classify_message(text, code):
+    assert classify(YtDlpDownloadError(f"ERROR: [site] abc: {text}")) == code
+    assert classify(ExtractorError(text, expected=True)) == code
+
+
+@pytest.mark.parametrize(
+    ("exc", "code"),
+    [
+        (UnsupportedError("https://media.example/login-required"), "unsupported_site"),
+        (GeoRestrictedError("not made available in your country"), "blocked"),
+        (UserNotLive(), "live"),
+        (DownloadError(ErrorCode.TOO_LARGE), "too_large"),
+        (ValueError("Private video"), "failed"),
+        (OSError(28, "No space left on device"), "failed"),
+    ],
+)
+def test_classify_type(exc, code):
+    assert classify(exc) == code
+
+
+def test_classify_ignores_words_in_the_video_id():
+    inner = ExtractorError("strange", video_id="this-video-is-private", ie="generic")
+    outer = YtDlpDownloadError(f"ERROR: {inner}", (type(inner), inner, None))
+    assert classify(outer) == ErrorCode.FAILED
+
+
+def test_classify_finds_the_guard_inside_wrapped_errors():
+    refused = NoSupportingHandlers([], [DownloadError(ErrorCode.ADDRESS_NOT_ALLOWED)])
+    wrapped = ExtractorError("Unable to download webpage", cause=refused)
+    outer = YtDlpDownloadError("ERROR: x", (type(wrapped), wrapped, None))
+    assert classify(outer) == ErrorCode.ADDRESS_NOT_ALLOWED
+
+
+def test_classify_survives_a_loop():
+    first, second = ValueError("a"), ValueError("b")
+    first.__cause__, second.__cause__ = second, first
+    assert classify(first) == ErrorCode.FAILED
