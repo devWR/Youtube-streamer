@@ -34,6 +34,58 @@ Shortly after the start the page shows the cover image, title and length of the 
 
 A file stays available for one hour. Starting a new download deletes the previous file.
 
+## How it works
+
+The web app never downloads a video itself. It starts a separate worker process for each download, so a stuck or cancelled one can be stopped completely.
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant Page as Page in the browser
+    participant App as Web app
+    participant Worker as Worker process
+    participant Site as Video site
+
+    User->>Page: Paste a link, choose quality, click Video or MP3
+    Page->>App: POST /jobs
+    App->>App: Check the link, delete the previous file
+    App->>Worker: Start
+    App-->>Page: Job ID
+
+    par The worker downloads
+        Worker->>Site: Look up the video (yt-dlp)
+        Site-->>Worker: Title, length, available formats
+        Worker-->>App: Title and length
+        Worker->>Site: Get the cover image
+        Worker-->>App: Small JPEG, if there is one
+        Worker->>Site: Download video and sound
+        Worker-->>App: Progress
+        Worker->>Worker: Merge or convert to MP3 (ffmpeg)
+        Worker-->>App: File is ready, or the reason why it failed
+    and The page asks every 2 seconds
+        loop Until the job is ready or failed
+            Page->>App: GET /jobs/ID
+            App-->>Page: State, percent, title, length
+        end
+        Page->>App: GET /jobs/ID/image
+        App-->>Page: Cover image
+    end
+
+    alt Wrong video, at any time before the end
+        User->>Page: Click Cancel
+        Page->>App: DELETE /jobs/ID
+        App->>Worker: Stop it
+        App->>App: Delete its files
+    else File is ready
+        User->>Page: Click Download file
+        Page->>App: GET /jobs/ID/file
+        App-->>User: Video or MP3 file
+        Note over App: Deletes the file after one hour or at the next start
+    end
+```
+
+Every connection of the worker is checked first. Addresses inside a private network are refused, also after a redirect.
+
 ## Settings
 
 Set these as environment variables, for example under `environment` in `compose.yaml`.
