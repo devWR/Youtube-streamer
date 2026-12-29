@@ -470,3 +470,51 @@ def test_error_text_of_the_store_is_not_logged(make, store, monkeypatch, caplog)
     assert manager.cancel(job.id) is True
     assert "PermissionError" in caplog.text
     assert "secret" not in caplog.text
+
+
+@pytest.fixture
+def first_delete_fails(store, monkeypatch):
+    delete, failures = store.delete, [PermissionError("secret")]
+
+    def flaky(job_id):
+        if failures:
+            raise failures.pop()
+        delete(job_id)
+
+    monkeypatch.setattr(store, "delete", flaky)
+
+
+def test_a_failed_deletion_is_made_up_for_by_the_next_job(
+    first_delete_fails, make, job_dirs, caplog
+):
+    caplog.set_level(logging.INFO)
+    manager = make(workers.finish)
+    first = finished(manager, manager.start(URL, "mp4"))
+    manager.cancel(first.id)
+    assert first.path.exists()
+    assert "job removed" not in caplog.text
+
+    second = finished(manager, manager.start(URL, "mp4"))
+    assert job_dirs() == [second.path.parent]
+    manager.cancel(second.id)
+    assert "job removed" in caplog.text
+
+
+def test_a_failed_deletion_is_made_up_for_at_shutdown(first_delete_fails, make, job_dirs):
+    manager = make(workers.finish)
+    finished(manager, manager.start(URL, "mp4"))
+    manager.shutdown()
+    assert job_dirs() == []
+
+
+def test_leftovers_that_cannot_be_deleted_do_not_stop_a_new_job(make, store, monkeypatch, caplog):
+    manager = make(workers.finish)
+
+    def broken():
+        raise PermissionError("secret")
+
+    monkeypatch.setattr(store, "clear", broken)
+    assert finished(manager, manager.start(URL, "mp4")).state == "ready"
+    manager.shutdown()
+    assert caplog.text.count("leftover files not deleted: type=PermissionError") == 2
+    assert "secret" not in caplog.text

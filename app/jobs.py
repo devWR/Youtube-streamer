@@ -70,6 +70,7 @@ class JobManager:
             if self._current and not self._current.job.finished:
                 raise JobRunning(self._current.job.id)
             self._remove_current()
+            self._clear_leftovers()
 
             job = Job(secrets.token_hex(16))
             thread = _JobThread(
@@ -102,12 +103,20 @@ class JobManager:
         with self._lock:
             self._closed = True
             self._remove_current()
+            self._clear_leftovers()
 
     def _remove_current(self) -> None:
         # Forgotten first, so that get() cannot show a job whose files are being deleted.
         thread, self._current = self._current, None
         if thread:
             thread.end()
+
+    def _clear_leftovers(self) -> None:
+        # A job whose files could not be deleted would otherwise fill the disk for the next one.
+        try:
+            self._store.clear()
+        except Exception as exc:
+            log.error("leftover files not deleted: type=%s", type(exc).__name__)
 
 
 class _JobThread(threading.Thread):
@@ -165,8 +174,8 @@ class _JobThread(threading.Thread):
             while not self.expired() and not self._end.wait(self._poll_interval):
                 pass
 
-        self._delete_files()
-        log.info("job removed")
+        if self._delete_files():
+            log.info("job removed")
 
     def _finish(self, **changes) -> None:
         self._expires_at = self._clock() + self._settings.file_lifetime_seconds
@@ -216,11 +225,13 @@ class _JobThread(threading.Thread):
             return ErrorCode.TOO_LARGE
         return None
 
-    def _delete_files(self) -> None:
+    def _delete_files(self) -> bool:
         try:
             self._store.delete(self.job.id)
         except Exception as exc:
             log.error("job files not deleted: type=%s", type(exc).__name__)
+            return False
+        return True
 
 
 def _file_inside(path: Path, job_dir: Path) -> Path | None:
